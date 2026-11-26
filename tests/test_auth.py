@@ -146,6 +146,16 @@ def test_manager_cannot_manage_users():
     assert not has_permission(Role.MANAGER, "user.manage")
 
 
+def test_manage_implies_view():
+    # The Products and Customers screens are gated on `.view`; a manager
+    # holds only `.manage` and must still be able to open them.
+    assert has_permission(Role.MANAGER, "product.view")
+    assert has_permission(Role.MANAGER, "customer.view")
+    assert has_permission(Role.MANAGER, "supplier.view")
+    assert not has_permission(Role.MANAGER, "user.view")
+    assert not has_permission(Role.CASHIER, "stock.view")
+
+
 def test_cashier_can_sell_but_not_much_else():
     assert has_permission(Role.CASHIER, "sale.create")
     assert not has_permission(Role.CASHIER, "stock.manage")
@@ -165,6 +175,17 @@ def test_admin_can_sign_in(db):
 def test_wrong_password_is_rejected(db):
     with pytest.raises(AuthenticationError):
         AuthService().login(ADMIN_USERNAME, "not the password")
+
+
+def test_repeated_wrong_passwords_lock_the_username(monkeypatch):
+    """No database needed: the lockout is checked before the user is looked up."""
+    from smartpos.services import auth_service
+
+    monkeypatch.setattr(auth_service, "_failures", {})
+    for _ in range(auth_service.MAX_FAILURES):
+        auth_service._record_failure("zz_guess")
+    with pytest.raises(AuthenticationError, match="Too many wrong passwords"):
+        AuthService().login("zz_guess", "anything")
 
 
 def test_unknown_user_and_wrong_password_give_the_same_message(db):

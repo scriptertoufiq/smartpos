@@ -35,7 +35,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from smartpos.config import get_settings
+from smartpos.ui.currency import currency_symbol
 from smartpos.core.exceptions import SmartPOSError
 from smartpos.core.logging import get_logger
 from smartpos.services.auth_service import AuthService
@@ -57,7 +57,7 @@ class PaymentDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(380)
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
 
         form = QFormLayout(self)
         form.setContentsMargins(24, 20, 24, 20)
@@ -250,7 +250,7 @@ class PartyView(QWidget):
         self.f_opening.setDecimals(2)
         self.f_opening.setRange(-99_999_999.0, 99_999_999.0)
         self.f_opening.setGroupSeparatorShown(True)
-        card.add_row(f"Opening balance ({get_settings().currency_symbol})",
+        card.add_row(f"Opening balance ({currency_symbol()})",
                      self.f_opening)
 
         card.set_hint("The opening balance is what was already owed when the "
@@ -303,7 +303,7 @@ class PartyView(QWidget):
             self._report(exc)
             return
 
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         self.table.setRowCount(len(self._parties))
         for row, p in enumerate(self._parties):
             balance = self._balances.get(p.id, Decimal("0.00"))

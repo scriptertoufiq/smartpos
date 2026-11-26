@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from smartpos.config import get_settings
+from smartpos.ui.currency import currency_symbol
 from smartpos.core.exceptions import SmartPOSError
 from smartpos.core.logging import get_logger
 from smartpos.services.auth_service import AuthService
@@ -204,7 +204,7 @@ class DashboardView(QWidget):
 
     def refresh(self) -> None:
         """Reload this screen's data from its service."""
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         try:
             summary = self._reports.dashboard_summary(date.today(), self._warehouse_id())
             low = self._stock.low_stock(self._warehouse_id())

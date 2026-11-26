@@ -16,9 +16,11 @@ from smartpos.core.exceptions import ValidationError
 from smartpos.core.logging import get_logger
 from smartpos.db.connection import transaction
 from smartpos.db.party_repository import SupplierPaymentRepository, SupplierRepository
+from smartpos.db.purchase_repository import PurchaseRepository
 from smartpos.db.user_repository import ActivityLogRepository
 from smartpos.models.supplier import Supplier
 from smartpos.services.auth_service import AuthService
+from smartpos.services.settlement import refresh_purchase, supplier_payable
 
 log = get_logger(__name__)
 
@@ -42,6 +44,7 @@ class SupplierService:
     def __init__(self, auth: AuthService | None = None) -> None:
         self._repo = SupplierRepository()
         self._payments = SupplierPaymentRepository()
+        self._purchases = PurchaseRepository()
         self._audit = ActivityLogRepository()
         self._auth = auth
 
@@ -135,24 +138,49 @@ class SupplierService:
             raise ValidationError(f"Unknown payment method {method!r}.")
 
         with transaction() as conn:
-            supplier = self._repo.get(supplier_id, conn)
+            supplier = self._repo.lock(supplier_id, conn)
             if supplier is None:
                 raise ValidationError("That supplier no longer exists.")
 
-            outstanding = self.payable_balance(supplier_id)
+            outstanding = supplier_payable(self._repo.balance_parts(supplier_id, conn))
             if amount > outstanding:
                 raise ValidationError(
                     f"The shop owes {supplier['name']} {outstanding}. Paying "
                     f"{amount} would overpay by {amount - outstanding}; record "
                     "the purchase it covers first.")
 
-            payment_id = self._payments.insert(
-                {"supplier_id": supplier_id, "direction": "out", "amount": amount,
-                 "method": method, "reference_type": None, "reference_id": None,
-                 "user_id": actor.id, "paid_at": datetime.now(),
-                 "note": (note or "").strip() or None}, conn)
+            # Oldest unpaid purchases first, one linked row each; any remainder
+            # settles the opening balance.
+            note = (note or "").strip() or None
+            remaining = amount
+            payment_ids: list[int] = []
+            for purchase in self._purchases.lock_open_for_supplier(supplier_id, conn):
+                if remaining <= ZERO:
+                    break
+                owed = max(ZERO, Decimal(str(purchase["grand_total"]))
+                           - self._purchases.paid_total(purchase["id"], conn))
+                take = min(owed, remaining)
+                if take <= ZERO:
+                    refresh_purchase(self._purchases, purchase, conn)
+                    continue
+                payment_ids.append(self._payments.insert(
+                    {"supplier_id": supplier_id, "direction": "out", "amount": take,
+                     "method": method, "reference_type": "purchase",
+                     "reference_id": purchase["id"], "user_id": actor.id,
+                     "paid_at": datetime.now(), "note": note}, conn))
+                refresh_purchase(self._purchases, purchase, conn)
+                remaining -= take
+            if remaining > ZERO:
+                payment_ids.append(self._payments.insert(
+                    {"supplier_id": supplier_id, "direction": "out",
+                     "amount": remaining, "method": method,
+                     "reference_type": None, "reference_id": None,
+                     "user_id": actor.id, "paid_at": datetime.now(),
+                     "note": note}, conn))
+            payment_id = payment_ids[0]
             self._audit.record(actor.id, "supplier.pay", "suppliers", supplier_id,
-                               {"amount": str(amount), "method": method}, conn)
+                               {"amount": str(amount), "method": method,
+                                "payments": payment_ids}, conn)
         log.info("Paid %s to %s", amount, supplier["name"])
         return payment_id
 

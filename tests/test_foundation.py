@@ -238,3 +238,17 @@ def test_main_check_flag_exits_zero(db):
     finally:
         connection.close_pool()
         connection.init_pool()
+
+
+def test_the_session_time_zone_is_the_local_offset():
+    """NOW() must agree with datetime.now(), which documents are stamped with."""
+    import re
+    from datetime import datetime
+
+    from smartpos.db.connection import local_utc_offset
+
+    offset = local_utc_offset()
+    assert re.fullmatch(r"[+-]\d{2}:\d{2}", offset)
+    expected = datetime.now().astimezone().utcoffset().total_seconds() / 60
+    sign = -1 if offset[0] == "-" else 1
+    assert sign * (int(offset[1:3]) * 60 + int(offset[4:6])) == expected

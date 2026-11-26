@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from typing import Any
 
 import mysql.connector
@@ -58,6 +59,15 @@ def _describe(exc: mysql.connector.Error) -> str:
     return f"MySQL error {code}: {exc.msg or exc}"
 
 
+def local_utc_offset() -> str:
+    """This computer's UTC offset as MySQL wants it, e.g. '+06:00'."""
+    offset = datetime.now().astimezone().utcoffset() or timedelta(0)
+    minutes = int(offset.total_seconds() // 60)
+    sign = "+" if minutes >= 0 else "-"
+    hours, mins = divmod(abs(minutes), 60)
+    return f"{sign}{hours:02d}:{mins:02d}"
+
+
 def init_pool() -> None:
     """Create the connection pool from the configured database settings."""
     global _pool
@@ -78,7 +88,10 @@ def init_pool() -> None:
                 charset="utf8mb4",
                 collation="utf8mb4_unicode_ci",
                 autocommit=False,
-                time_zone="+00:00",
+                # Services stamp documents with datetime.now(), local time, into
+                # DATETIME columns. NOW() and CURRENT_TIMESTAMP defaults must
+                # agree, or the stock ledger and audit log drift by the offset.
+                time_zone=local_utc_offset(),
                 use_pure=True,
             )
         except mysql.connector.Error as exc:

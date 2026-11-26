@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from smartpos.config import get_settings
+from smartpos.ui.currency import currency_symbol
 from smartpos.core.exceptions import SmartPOSError
 from smartpos.core.logging import get_logger
 from smartpos.services.auth_service import AuthService
@@ -165,7 +165,7 @@ class SaleReturnView(QWidget):
             self._report(exc)
             return
 
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         self.history.setRowCount(len(rows))
         for r, row in enumerate(rows):
             when = row["return_date"]
@@ -200,7 +200,7 @@ class SaleReturnView(QWidget):
 
         self._sale = sale
         self._lines = lines
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         when = sale["sale_date"]
         already = self._returns.total_returned(sale["id"])
         self.summary.setText(
@@ -244,15 +244,18 @@ class SaleReturnView(QWidget):
 
     def _recalculate(self) -> None:
         total = ZERO
+        any_quantity = False
         for row, (spin, line) in enumerate(zip(self._spins, self._lines)):
             quantity = Decimal(str(spin.value()))
-            amount = (quantity * line.unit_price).quantize(Decimal("0.01"))
+            any_quantity = any_quantity or quantity > ZERO
+            # Net of line and bill discounts, the same figure the service saves.
+            amount = line.refund_for(quantity)
             total += amount
             cell = self.table.item(row, 5)
             if cell is not None:
                 cell.setText(f"{amount:,.2f}")
         self.total_label.setText(f"{total:,.2f}")
-        self.submit.setEnabled(total > ZERO and self._auth.can("sale_return.create"))
+        self.submit.setEnabled(any_quantity and self._auth.can("sale_return.create"))
 
     def _process(self) -> None:
         if self._sale is None:

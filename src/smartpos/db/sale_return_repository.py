@@ -56,6 +56,15 @@ class SaleReturnRepository(BaseRepository):
             " WHERE r.sale_id = %s GROUP BY i.sale_item_id", (sale_id,), conn)
         return {r["sale_item_id"]: Decimal(str(r["returned"])) for r in rows}
 
+    def refunded_per_line(self, sale_id: int, conn: Any = None) -> dict[int, Decimal]:
+        """How much money has already been refunded against each sold line."""
+        rows = self.fetch_all(
+            "SELECT i.sale_item_id, COALESCE(SUM(i.line_total), 0) AS refunded "
+            "  FROM sale_return_items i "
+            "  JOIN sale_returns r ON r.id = i.sale_return_id "
+            " WHERE r.sale_id = %s GROUP BY i.sale_item_id", (sale_id,), conn)
+        return {r["sale_item_id"]: Decimal(str(r["refunded"])) for r in rows}
+
     def lock_returned_per_line(self, sale_id: int, conn: Any) -> dict[int, Decimal]:
         """The same figures, but holding a lock on every return row of this sale.
 

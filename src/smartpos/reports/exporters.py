@@ -162,6 +162,11 @@ def to_excel(title: str, columns: list[str], rows: list[dict], output: Path,
             else:
                 values.append(value)
         sheet.append(values)
+        # A customer named "=HYPERLINK(...)" must stay a name. openpyxl turns
+        # any string starting with "=" into a formula; force it back to text.
+        for cell in sheet[sheet.max_row]:
+            if cell.data_type == "f":
+                cell.data_type = "s"
 
     for index, column in enumerate(columns, start=1):
         letter = get_column_letter(index)

@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from smartpos.config import get_settings
+from smartpos.ui.currency import currency_symbol
 from smartpos.core.exceptions import SmartPOSError
 from smartpos.core.logging import get_logger
 from smartpos.reports import invoice as invoice_report
@@ -173,7 +173,7 @@ class SaleListView(QWidget):
             self._report(exc)
             return
 
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         self.table.setRowCount(len(rows))
         for row, s in enumerate(rows):
             when = s["sale_date"]
@@ -274,7 +274,7 @@ class SaleListView(QWidget):
         dialog.setWindowTitle(f"Collect against {sale['invoice_no']}")
         form = QFormLayout(dialog)
         form.setContentsMargins(24, 20, 24, 20)
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         form.addRow("Customer", QLabel(sale["customer_name"]))
         form.addRow("Outstanding", QLabel(f"{symbol} {outstanding:,.2f}"))
         amount = QDoubleSpinBox()

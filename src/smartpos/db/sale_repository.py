@@ -64,6 +64,46 @@ class SaleRepository(BaseRepository):
         sql.append("ORDER BY s.sale_date DESC")
         return self.fetch_all(" ".join(sql), tuple(params), conn)
 
+    def lock(self, sale_id: int, conn: Any) -> Row | None:
+        """Re-read one sale holding a row lock until the transaction ends.
+
+        Every write that depends on a sale's status or what is left to pay
+        takes this first, so two tills cannot both act on the same figures.
+        """
+        return self.fetch_one(
+            "SELECT * FROM sales WHERE id = %s FOR UPDATE", (sale_id,), conn)
+
+    def lock_open_for_customer(self, customer_id: int, conn: Any) -> list[Row]:
+        """Completed sales of a customer not yet fully paid, oldest first, locked."""
+        return self.fetch_all(
+            "SELECT * FROM sales WHERE customer_id = %s AND status = 'completed' "
+            "AND payment_status <> 'paid' ORDER BY sale_date, id FOR UPDATE",
+            (customer_id,), conn)
+
+    def settlement(self, sale_id: int, conn: Any = None) -> dict[str, Decimal]:
+        """The figures that decide what is still owed on one sale.
+
+        returned: value of goods brought back against it.
+        paid:     net money received against the sale itself.
+        refunded: cash handed back for its returns.
+        """
+        row = self.fetch_one(
+            "SELECT s.grand_total, "
+            "  (SELECT COALESCE(SUM(r.total_amount), 0) FROM sale_returns r "
+            "    WHERE r.sale_id = s.id) AS returned, "
+            "  (SELECT COALESCE(SUM(CASE WHEN p.direction = 'in' THEN p.amount "
+            "          ELSE -p.amount END), 0) FROM customer_payments p "
+            "    WHERE p.reference_type = 'sale' AND p.reference_id = s.id) AS paid, "
+            "  (SELECT COALESCE(SUM(p.amount), 0) FROM customer_payments p "
+            "     JOIN sale_returns r ON r.id = p.reference_id "
+            "    WHERE p.reference_type = 'sale_return' AND p.direction = 'out' "
+            "      AND r.sale_id = s.id) AS refunded "
+            "  FROM sales s WHERE s.id = %s", (sale_id,), conn)
+        if row is None:
+            return {}
+        return {key: Decimal(str(row[key] or 0))
+                for key in ("grand_total", "returned", "paid", "refunded")}
+
     def paid_total(self, sale_id: int, conn: Any = None) -> Decimal:
         value = self.fetch_value(
             "SELECT COALESCE(SUM(CASE WHEN direction = 'in' THEN amount "

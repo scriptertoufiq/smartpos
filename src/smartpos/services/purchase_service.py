@@ -22,6 +22,7 @@ from smartpos.db.purchase_repository import PurchaseItemRepository, PurchaseRepo
 from smartpos.db.sequence_repository import SequenceRepository
 from smartpos.db.user_repository import ActivityLogRepository
 from smartpos.services.auth_service import AuthService
+from smartpos.services.settlement import refresh_purchase, status_for, supplier_payable
 from smartpos.services.stock_service import StockService
 
 log = get_logger(__name__)
@@ -198,17 +199,27 @@ class PurchaseService:
             raise ValidationError(f"Unknown payment method {method!r}.")
 
         with transaction() as conn:
-            purchase = self._repo.get(purchase_id, conn)
-            if purchase is None:
+            header = self._repo.get(purchase_id, conn)
+            if header is None:
                 raise ValidationError("That purchase no longer exists.")
+            # Supplier first, then the purchase: the order a general supplier
+            # payment takes too, so two clerks cannot both pay the same balance.
+            self._suppliers.lock(header["supplier_id"], conn)
+            purchase = self._repo.lock(purchase_id, conn)
 
             already = self._repo.paid_total(purchase_id, conn)
             grand_total = Decimal(str(purchase["grand_total"]))
-            outstanding = (grand_total - already).quantize(MONEY)
+            outstanding = max(ZERO, (grand_total - already).quantize(MONEY))
             if amount > outstanding:
                 raise ValidationError(
-                    f"{purchase['reference_no']} has {outstanding} left to pay. "
+                    f"{header['reference_no']} has {outstanding} left to pay. "
                     f"Paying {amount} would overpay by {amount - outstanding}.")
+            payable = supplier_payable(
+                self._suppliers.balance_parts(purchase["supplier_id"], conn))
+            if amount > payable:
+                raise ValidationError(
+                    f"The shop owes {header['supplier_name']} {max(ZERO, payable)} "
+                    f"in total. Paying {amount} would overpay them.")
 
             self._payments.insert({
                 "supplier_id": purchase["supplier_id"], "direction": "out",
@@ -216,16 +227,11 @@ class PurchaseService:
                 "reference_type": "purchase", "reference_id": purchase_id,
                 "user_id": actor.id, "paid_at": datetime.now(),
                 "note": (note or "").strip() or None}, conn)
-
-            paid = (already + amount).quantize(MONEY)
-            self._repo.update(purchase_id, {
-                "paid_amount": paid,
-                "payment_status": str(self._status_for(paid, grand_total)),
-            }, conn)
+            refresh_purchase(self._repo, purchase, conn)
 
             self._audit.record(actor.id, "purchase.payment", "purchases",
                                purchase_id, {"amount": str(amount)}, conn)
-        log.info("Paid %s against purchase %s", amount, purchase["reference_no"])
+        log.info("Paid %s against purchase %s", amount, header["reference_no"])
 
     def recompute_paid(self, purchase_id: int) -> Decimal:
         """Rebuild the cached paid_amount from the payment rows.
@@ -251,7 +257,6 @@ class PurchaseService:
         if not draft.lines:
             raise ValidationError("A purchase needs at least one product.")
 
-        seen: set[int] = set()
         for line in draft.lines:
             line.quantity = self._quantity(line.quantity)
             line.unit_cost = self._money(line.unit_cost, "Unit cost")
@@ -262,7 +267,6 @@ class PurchaseService:
             if line.discount > (line.quantity * line.unit_cost):
                 raise ValidationError(
                     "A line discount cannot exceed the value of the line.")
-            seen.add(line.product_id)
 
         draft.discount = self._money(draft.discount, "Discount")
         draft.tax_amount = self._money(draft.tax_amount, "Tax")
@@ -275,11 +279,7 @@ class PurchaseService:
 
     @staticmethod
     def _status_for(paid: Decimal, grand_total: Decimal) -> PaymentStatus:
-        if paid <= ZERO:
-            return PaymentStatus.DUE
-        if paid >= grand_total:
-            return PaymentStatus.PAID
-        return PaymentStatus.PARTIAL
+        return status_for(paid, grand_total)
 
     def _require(self):
         if self._auth is None:

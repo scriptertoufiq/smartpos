@@ -52,6 +52,18 @@ class PurchaseRepository(BaseRepository):
         params.append(limit)
         return self.fetch_all(" ".join(sql), tuple(params), conn)
 
+    def lock(self, purchase_id: int, conn: Any) -> Row | None:
+        """Re-read one purchase holding a row lock until the transaction ends."""
+        return self.fetch_one(
+            "SELECT * FROM purchases WHERE id = %s FOR UPDATE", (purchase_id,), conn)
+
+    def lock_open_for_supplier(self, supplier_id: int, conn: Any) -> list[Row]:
+        """Purchases from a supplier not yet fully paid, oldest first, locked."""
+        return self.fetch_all(
+            "SELECT * FROM purchases WHERE supplier_id = %s "
+            "AND payment_status <> 'paid' ORDER BY purchase_date, id FOR UPDATE",
+            (supplier_id,), conn)
+
     def paid_total(self, purchase_id: int, conn: Any = None) -> Decimal:
         """Sum of supplier payments against this purchase.
 

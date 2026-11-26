@@ -52,6 +52,7 @@ class ReportService:
     def dashboard_summary(self, on: date | None = None,
                           warehouse_id: int | None = None) -> dict[str, Any]:
         """Today's sales, today's collection, low-stock count and a trend."""
+        self._require()
         on = on or date.today()
         today = self._repo.sales_totals(on, on, warehouse_id)
         collected = self._repo.collected_on(on)
@@ -74,6 +75,7 @@ class ReportService:
 
     def sales_report(self, date_from: date, date_to: date,
                      warehouse_id: int | None = None) -> Report:
+        self._require()
         rows = self._repo.sales_detail(date_from, date_to, warehouse_id)
         totals = self._repo.sales_totals(date_from, date_to, warehouse_id)
         return Report(
@@ -89,6 +91,7 @@ class ReportService:
             note="Held and cancelled sales are excluded.")
 
     def purchase_report(self, date_from: date, date_to: date) -> Report:
+        self._require()
         rows = self._repo.purchases_detail(date_from, date_to)
         billed = sum((_money(r["grand_total"]) for r in rows), ZERO)
         paid = sum((_money(r["paid_amount"]) for r in rows), ZERO)
@@ -102,6 +105,7 @@ class ReportService:
                     "outstanding": billed - paid})
 
     def sale_return_report(self, date_from: date, date_to: date) -> Report:
+        self._require()
         rows = self._repo.returns_detail(date_from, date_to)
         return Report(
             title=f"Sale returns · {date_from} to {date_to}",
@@ -112,6 +116,7 @@ class ReportService:
                     "refunded": sum((_money(r["total_amount"]) for r in rows), ZERO)})
 
     def stock_report(self, warehouse_id: int | None = None) -> Report:
+        self._require()
         rows = self._repo.stock_detail(warehouse_id)
         return Report(
             title="Stock on hand",
@@ -129,13 +134,14 @@ class ReportService:
         Every figure is returned, not only the answer, so a number that looks
         wrong can be traced to the part that produced it.
         """
+        self._require()
         sales = self._repo.sales_totals(date_from, date_to, warehouse_id)
         cogs_row = self._repo.cost_of_goods_sold(date_from, date_to, warehouse_id)
         returns = self._repo.returns_totals(date_from, date_to, warehouse_id)
 
         line_revenue = _money(cogs_row.get("line_revenue"))
         header_discount = _money(sales.get("discount"))
-        returned = _money(returns.get("amount"))
+        returned = _money(returns.get("amount_ex_tax", returns.get("amount")))
         cogs = _money(cogs_row.get("cogs"))
         returned_cogs = _money(returns.get("cogs"))
 
@@ -157,6 +163,7 @@ class ReportService:
 
     def profit_report(self, date_from: date, date_to: date,
                       warehouse_id: int | None = None) -> Report:
+        self._require()
         figures = self.profit_loss(date_from, date_to, warehouse_id)
         labels = {
             "line_revenue": "Revenue from lines",
@@ -181,6 +188,7 @@ class ReportService:
 
     def top_products(self, date_from: date, date_to: date,
                      limit: int = 10) -> Report:
+        self._require()
         rows = self._repo.top_products(date_from, date_to, limit)
         for row in rows:
             row["net_sold"] = Decimal(str(row["sold"])) - Decimal(str(row["returned"]))
@@ -192,6 +200,7 @@ class ReportService:
             rows=rows, totals={"products": len(rows)})
 
     def slow_moving_products(self, days: int = 30, limit: int = 50) -> Report:
+        self._require()
         since = date.today() - timedelta(days=days)
         rows = self._repo.slow_moving(since, limit)
         return Report(
@@ -201,6 +210,7 @@ class ReportService:
             note="Products holding stock that have not sold in the period.")
 
     def customer_dues(self) -> Report:
+        self._require()
         rows = self._repo.customer_dues()
         return Report(
             title="Customer dues", columns=["customer", "phone", "due"],
@@ -209,6 +219,7 @@ class ReportService:
                     "due": sum((_money(r["due"]) for r in rows), ZERO)})
 
     def supplier_payables(self) -> Report:
+        self._require()
         rows = self._repo.supplier_payables()
         return Report(
             title="Supplier payables", columns=["supplier", "phone", "payable"],
@@ -253,6 +264,9 @@ class ReportService:
         return builders[key]()
 
     def _require(self):
+        # Reports show every sale, cost and margin; no anonymous access.
         if self._auth is None:
-            return None
+            raise ValidationError(
+                "This action needs a signed-in user; the service was created "
+                "without one.")
         return self._auth.require(VIEW)

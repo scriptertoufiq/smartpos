@@ -27,6 +27,8 @@ from smartpos.services.sale_return_service import (
     ReturnDraft,
     ReturnLine,
     SaleReturnService,
+    line_value,
+    refund_amount,
 )
 from smartpos.services.sale_service import SaleDraft, SaleLine, SaleService
 from smartpos.services.stock_service import StockService
@@ -332,6 +334,38 @@ def test_the_return_total_is_the_sold_price_not_todays(ctx):
     return_id = returns.create(
         ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("2"))]))
     assert Decimal(str(returns.get(return_id)["total_amount"])) == Decimal("840.00")
+
+
+def test_a_return_refunds_what_was_paid_after_discounts(ctx):
+    # 4 x 420 = 1680, with 50% off the bill: the customer paid 840, so
+    # returning half the goods gives back 420, not 840.
+    sales, returns = ctx["sales"], ctx["returns"]
+    sale_id = sales.create(SaleDraft(
+        warehouse_id=ctx["warehouse"],
+        lines=[SaleLine(ctx["rice"], Decimal("4"), Decimal("420.00"))],
+        discount_type="percent", discount_value=Decimal("50"),
+        tendered=Decimal("840.00")))
+    item_id = returns.returnable_quantities(sale_id)[0].sale_item_id
+    first = returns.create(ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("2"))]))
+    assert Decimal(str(returns.get(first)["total_amount"])) == Decimal("420.00")
+    second = returns.create(ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("2"))]))
+    assert Decimal(str(returns.get(second)["total_amount"])) == Decimal("420.00")
+
+
+# Pure arithmetic; runs without a database.
+
+def test_line_value_shares_the_bill_discount():
+    assert line_value(Decimal("100"), Decimal("200"), Decimal("100")) == Decimal("50.00")
+    assert line_value(Decimal("100"), Decimal("0"), Decimal("0")) == Decimal("0.00")
+
+
+def test_partial_refunds_never_add_up_to_more_than_was_paid():
+    paid, left, refunded = Decimal("100.00"), Decimal("3"), Decimal("0")
+    for _ in range(3):
+        amount = refund_amount(paid - refunded, left, Decimal("1"))
+        refunded += amount
+        left -= 1
+    assert refunded == paid          # 33.33 + 33.33 + 33.34
 
 
 def test_an_unknown_refund_method_is_refused(ctx):

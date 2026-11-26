@@ -65,9 +65,16 @@ def needs_rehash(hashed: str) -> bool:
 
 
 def has_permission(role: Role, permission: str) -> bool:
-    """Return True if `role` is allowed to perform `permission`."""
+    """Return True if `role` is allowed to perform `permission`.
+
+    Holding `<area>.manage` implies `<area>.view`: anyone who may change a
+    thing may also look at it.
+    """
     granted = ROLE_PERMISSIONS.get(Role(role), frozenset())
-    return WILDCARD in granted or permission in granted
+    if WILDCARD in granted or permission in granted:
+        return True
+    area, _, action = permission.rpartition(".")
+    return action == "view" and f"{area}.manage" in granted
 
 
 def permissions_for(role: Role) -> frozenset[str]:

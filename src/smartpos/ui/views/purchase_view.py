@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from smartpos.config import get_settings
+from smartpos.ui.currency import currency_symbol
 from smartpos.core.exceptions import SmartPOSError
 from smartpos.core.logging import get_logger
 from smartpos.services.auth_service import AuthService
@@ -46,7 +46,7 @@ class PurchaseEntryPage(QWidget):
         super().__init__(parent)
         self._products = {p.id: p for p in products}
         self._lines: list[PurchaseLine] = []
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -198,7 +198,7 @@ class PurchaseEntryPage(QWidget):
                 self.cart.setItem(row, col, item)
 
         draft = self._draft()
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         self.total_label.setText(
             f"Subtotal {symbol} {draft.subtotal:,.2f}     "
             f"Total {symbol} {draft.grand_total:,.2f}")
@@ -407,7 +407,7 @@ class PurchaseView(QWidget):
             self._report(exc)
             return
 
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         self.table.setRowCount(len(self._rows))
         for row, p in enumerate(self._rows):
             when = p["purchase_date"]
@@ -517,7 +517,7 @@ class PurchaseView(QWidget):
         dialog.setWindowTitle(f"Pay {purchase['reference_no']}")
         form = QFormLayout(dialog)
         form.setContentsMargins(24, 20, 24, 20)
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         form.addRow("Supplier", QLabel(purchase["supplier_name"]))
         form.addRow("Outstanding", QLabel(f"{symbol} {outstanding:,.2f}"))
         amount = QDoubleSpinBox()

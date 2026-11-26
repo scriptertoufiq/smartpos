@@ -60,7 +60,8 @@ class ReportRepository(BaseRepository):
                            conn: Any = None) -> Row:
         sql = [
             "SELECT COALESCE(SUM(i.quantity * i.unit_cost), 0) AS cogs,",
-            "       COALESCE(SUM(i.line_total), 0)             AS line_revenue",
+            # Line tax is collected for the state, not earned: keep it out.
+            "       COALESCE(SUM(i.line_total - i.tax_amount), 0) AS line_revenue",
             "  FROM sale_items i JOIN sales s ON s.id = i.sale_id",
             f" WHERE {_COMPLETED}",
         ]
@@ -78,6 +79,13 @@ class ReportRepository(BaseRepository):
         sql = [
             "SELECT COUNT(DISTINCT r.id) AS returns,",
             "       COALESCE(SUM(ri.line_total), 0)              AS amount,",
+            # A refund gives back the tax share too. For profit, only the
+            # pre-tax part counts: the refund scaled by (grand - all tax) / grand.
+            "       COALESCE(SUM(CASE WHEN s.grand_total > 0 THEN",
+            "           ri.line_total * (s.grand_total - s.tax_amount",
+            "             - (SELECT COALESCE(SUM(x.tax_amount), 0) FROM sale_items x",
+            "                 WHERE x.sale_id = s.id)) / s.grand_total",
+            "           ELSE 0 END), 0)                         AS amount_ex_tax,",
             "       COALESCE(SUM(ri.quantity * si.unit_cost), 0) AS cogs",
             "  FROM sale_return_items ri",
             "  JOIN sale_returns r ON r.id = ri.sale_return_id",
@@ -187,19 +195,24 @@ class ReportRepository(BaseRepository):
             "SELECT p.sku, p.name AS product,",
             "       SUM(i.quantity) AS sold,",
             "       COALESCE(SUM(ret.returned), 0) AS returned,",
-            "       SUM(i.line_total) AS revenue,",
-            "       SUM(i.quantity * i.unit_cost) AS cost",
+            # Revenue and cost of what stayed sold: less refunds, less the
+            # cost of the goods that came back.
+            "       SUM(i.line_total) - COALESCE(SUM(ret.refunded), 0) AS revenue,",
+            "       SUM((i.quantity - COALESCE(ret.returned, 0)) * i.unit_cost) AS cost",
             "  FROM sale_items i",
             "  JOIN sales s ON s.id = i.sale_id",
             "  JOIN products p ON p.id = i.product_id",
-            "  LEFT JOIN (SELECT sale_item_id, SUM(quantity) AS returned",
+            "  LEFT JOIN (SELECT sale_item_id, SUM(quantity) AS returned,",
+            "                    SUM(line_total) AS refunded",
             "               FROM sale_return_items GROUP BY sale_item_id) ret",
             "         ON ret.sale_item_id = i.id",
             f" WHERE {_COMPLETED}",
         ]
         params: list[Any] = []
         _range(sql, params, date_from, date_to)
-        sql.append("GROUP BY p.id, p.sku, p.name ORDER BY sold DESC LIMIT %s")
+        sql.append("GROUP BY p.id, p.sku, p.name "
+                   "ORDER BY SUM(i.quantity) - COALESCE(SUM(ret.returned), 0) DESC "
+                   "LIMIT %s")
         params.append(limit)
         return self.fetch_all(" ".join(sql), tuple(params), conn)
 

@@ -105,8 +105,12 @@ def ctx(db):
         lines=[PurchaseLine(rice, Decimal("100"), Decimal("395.50")),
                PurchaseLine(oil, Decimal("50"), Decimal("160.00"))]))
 
+    # Credit needs a named buyer; the walk-in customer cannot owe money.
+    debtor = CustomerService(auth).create(f"{MARK} Debtor")
+
     yield {"auth": auth, "sales": sales, "products": products, "stock": stock,
-           "warehouse": warehouse, "rice": rice, "oil": oil, "supplier": supplier}
+           "warehouse": warehouse, "rice": rice, "oil": oil, "supplier": supplier,
+           "debtor": debtor}
     _purge()
 
 
@@ -246,14 +250,14 @@ def test_exact_tender_leaves_no_change(ctx):
 
 
 def test_an_underpayment_is_partial_and_change_stays_zero(ctx):
-    sale = ctx["sales"].get(ctx["sales"].create(_draft(ctx, tendered=Decimal("500.00"))))
+    sale = ctx["sales"].get(ctx["sales"].create(_draft(ctx, customer_id=ctx["debtor"], tendered=Decimal("500.00"))))
     assert sale["payment_status"] == "partial"
     assert Decimal(str(sale["change_amount"])) == Decimal("0.00")
     assert Decimal(str(sale["paid_amount"])) == Decimal("500.00")
 
 
 def test_a_credit_sale_is_due(ctx):
-    sale = ctx["sales"].get(ctx["sales"].create(_draft(ctx, tendered=Decimal("0"))))
+    sale = ctx["sales"].get(ctx["sales"].create(_draft(ctx, customer_id=ctx["debtor"], tendered=Decimal("0"))))
     assert sale["payment_status"] == "due"
 
 
@@ -267,14 +271,14 @@ def test_the_tender_reaches_the_customer_ledger_without_the_change(ctx):
 
 def test_a_later_payment_settles_a_due_sale(ctx):
     sales = ctx["sales"]
-    sale_id = sales.create(_draft(ctx, tendered=Decimal("0")))
+    sale_id = sales.create(_draft(ctx, customer_id=ctx["debtor"], tendered=Decimal("0")))
     sales.record_payment(sale_id, "840.00")
     assert sales.get(sale_id)["payment_status"] == "paid"
 
 
 def test_overpaying_a_due_sale_is_refused(ctx):
     sales = ctx["sales"]
-    sale_id = sales.create(_draft(ctx, tendered=Decimal("300.00")))
+    sale_id = sales.create(_draft(ctx, customer_id=ctx["debtor"], tendered=Decimal("300.00")))
     with pytest.raises(ValidationError, match="540.00 left to pay"):
         sales.record_payment(sale_id, "600.00")
 
@@ -368,6 +372,48 @@ def test_a_held_bill_cannot_be_completed_twice(ctx):
     sales.complete_held(sale_id, tendered=Decimal("840.00"))
     with pytest.raises(ValidationError, match="already been"):
         sales.complete_held(sale_id, tendered=Decimal("840.00"))
+
+
+def test_a_resumed_bill_survives_a_sale_that_fails(ctx):
+    # The cart was edited to 500 bags; only 100 are in stock. The sale fails,
+    # and the held bill must still be there to recall.
+    sales = ctx["sales"]
+    held_id = sales.hold(_draft(ctx))
+    too_many = _draft(ctx, lines=[SaleLine(ctx["rice"], Decimal("500"),
+                                           Decimal("420.00"))],
+                      tendered=Decimal("210000.00"))
+    with pytest.raises(InsufficientStock):
+        sales.create(too_many, replaces_held=held_id)
+    assert sales.get(held_id)["status"] == "held"
+
+
+def test_completing_a_resumed_bill_replaces_it(ctx):
+    sales = ctx["sales"]
+    held_id = sales.hold(_draft(ctx))
+    sale_id = sales.create(_draft(ctx), replaces_held=held_id)
+    assert sales.get(held_id) is None
+    assert sales.get(sale_id)["status"] == "completed"
+
+
+def test_a_disabled_product_cannot_be_sold(ctx):
+    ctx["products"].deactivate(ctx["rice"])
+    with pytest.raises(ValidationError, match="disabled"):
+        ctx["sales"].create(_draft(ctx))
+
+
+def test_a_held_bill_with_a_since_disabled_product_cannot_complete(ctx):
+    sales = ctx["sales"]
+    held_id = sales.hold(_draft(ctx))
+    ctx["products"].deactivate(ctx["rice"])
+    with pytest.raises(ValidationError, match="disabled"):
+        sales.complete_held(held_id, tendered=Decimal("840.00"))
+
+
+def test_a_walk_in_sale_cannot_be_left_unpaid(ctx):
+    with pytest.raises(ValidationError, match="named customer"):
+        ctx["sales"].create(_draft(ctx, tendered=Decimal("0")))
+    with pytest.raises(ValidationError, match="named customer"):
+        ctx["sales"].create(_draft(ctx, tendered=Decimal("500.00")))
 
 
 def test_discarding_a_held_bill_removes_it(ctx):

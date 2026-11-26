@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
     QShortcut, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from smartpos.config import get_settings
+from smartpos.ui.currency import currency_symbol
 from smartpos.core.exceptions import SmartPOSError
 from smartpos.core.logging import get_logger
 from smartpos.services.auth_service import AuthService
@@ -59,7 +59,7 @@ class HeldBillsDialog(QDialog):
         layout.addWidget(QLabel("These bills are parked. None of them hold stock."))
 
         self.list = QListWidget()
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
         for bill in held:
             when = bill["sale_date"]
             item = QListWidgetItem(
@@ -187,7 +187,7 @@ class PosView(QWidget):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(8)
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
 
         grid = QGridLayout()
         grid.setVerticalSpacing(6)
@@ -554,6 +554,12 @@ class PosView(QWidget):
             return
         try:
             product = self._products.get_by_barcode(term)
+            if product is not None and not product.is_active:
+                self.message.setText(
+                    f"{product.name} is disabled and cannot be sold. "
+                    "Re-enable it in Products first.")
+                self._focus_entry()
+                return
             if product is None:
                 matches = self._products.search(term, limit=2)
                 if not matches:
@@ -787,9 +793,8 @@ class PosView(QWidget):
         if not self._lines:
             return
         try:
-            if self._resumed_id is not None:
-                self._sales.cancel_held(self._resumed_id)
-            self._sales.hold(self._draft())
+            # One transaction: the old held bill goes only if the new one saves.
+            self._sales.hold(self._draft(), replaces_held=self._resumed_id)
         except Exception as exc:
             self._report(exc)
             return
@@ -845,9 +850,8 @@ class PosView(QWidget):
         self.complete.setEnabled(False)
         self.complete.setText("Saving…")
         try:
-            if self._resumed_id is not None:
-                self._sales.cancel_held(self._resumed_id)
-            sale_id = self._sales.create(self._draft())
+            # One transaction: if the sale fails, the held bill is untouched.
+            sale_id = self._sales.create(self._draft(), replaces_held=self._resumed_id)
         except Exception as exc:
             self._report(exc)
             return

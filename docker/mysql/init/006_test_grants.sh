@@ -16,5 +16,9 @@ set -e
 
 mysql -uroot -p"$MYSQL_ROOT_PASSWORD" <<SQL
 GRANT ALL PRIVILEGES ON \`smartpos_restore_check\`.* TO '${MYSQL_USER}'@'%';
+-- The test suite's own schema (TEST_DB_NAME). Load it afterwards with
+--   DB_NAME=smartpos_test python scripts/init_db.py
+CREATE DATABASE IF NOT EXISTS \`smartpos_test\`;
+GRANT ALL PRIVILEGES ON \`smartpos_test\`.* TO '${MYSQL_USER}'@'%';
 FLUSH PRIVILEGES;
 SQL

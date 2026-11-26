@@ -140,11 +140,17 @@ class BackupService:
         return target
 
     def _dump_with_python(self, target: Path, settings) -> None:
-        """Read the schema and every row through the application's own connection."""
-        lines = [
+        """Read the schema and every row through the application's own connection.
+
+        Every table is read inside one REPEATABLE READ snapshot, so a sale made
+        while the backup runs is either wholly in it or wholly absent -- never
+        a sale header without its lines. Rows are streamed to the file a chunk
+        at a time rather than held in memory.
+        """
+        header = [
             "-- SmartPOS backup",
             f"-- taken {datetime.now():%Y-%m-%d %H:%M:%S} from {settings.database.name}",
-            "-- restore with: python scripts/restore_backup.py <this file>",
+            "-- restore with: python scripts/backup.py --restore <this file>",
             "",
             "SET NAMES utf8mb4;",
             "SET FOREIGN_KEY_CHECKS = 0;",
@@ -152,7 +158,14 @@ class BackupService:
             "",
         ]
 
-        with get_connection() as conn:
+        partial = target.with_name(target.name + ".part")
+        with get_connection() as conn, partial.open("w", encoding="utf-8") as out:
+            out.write("\n".join(header) + "\n")
+            if conn.in_transaction:
+                conn.rollback()
+            conn.start_transaction(consistent_snapshot=True,
+                                   isolation_level="REPEATABLE READ",
+                                   readonly=True)
             cursor = conn.cursor()
             try:
                 cursor.execute(
@@ -165,39 +178,46 @@ class BackupService:
                 for table in tables:
                     cursor.execute(f"SHOW CREATE TABLE `{table}`")
                     create = cursor.fetchone()[1]
-                    lines += [f"DROP TABLE IF EXISTS `{table}`;", create + ";", ""]
+                    out.write(f"DROP TABLE IF EXISTS `{table}`;\n{create};\n\n")
 
                     cursor.execute(f"SELECT * FROM `{table}`")
-                    rows = cursor.fetchall()
-                    if not rows:
-                        continue
                     columns = ", ".join(f"`{c[0]}`" for c in cursor.description)
-                    for start in range(0, len(rows), ROWS_PER_INSERT):
-                        chunk = rows[start:start + ROWS_PER_INSERT]
+                    wrote_any = False
+                    while True:
+                        chunk = cursor.fetchmany(ROWS_PER_INSERT)
+                        if not chunk:
+                            break
                         values = ",\n".join(
                             "(" + ", ".join(_literal(v) for v in row) + ")"
                             for row in chunk)
-                        lines.append(
-                            f"INSERT INTO `{table}` ({columns}) VALUES\n{values};")
-                    lines.append("")
+                        out.write(f"INSERT INTO `{table}` ({columns}) VALUES\n{values};\n")
+                        wrote_any = True
+                    if wrote_any:
+                        out.write("\n")
 
                 # Views last: they reference the tables above.
                 for view in views:
                     cursor.execute(f"SHOW CREATE VIEW `{view}`")
                     create = _strip_definer(cursor.fetchone()[1])
-                    lines += [f"DROP VIEW IF EXISTS `{view}`;", create + ";", ""]
+                    out.write(f"DROP VIEW IF EXISTS `{view}`;\n{create};\n\n")
             finally:
                 cursor.close()
+                conn.rollback()                 # read-only; just end the snapshot
 
-        lines += ["SET FOREIGN_KEY_CHECKS = 1;", ""]
-        target.write_text("\n".join(lines), encoding="utf-8")
+            out.write("SET FOREIGN_KEY_CHECKS = 1;\n")
+        # Only a finished dump takes the real name, so a crash halfway never
+        # leaves a truncated file that looks like a good backup.
+        partial.replace(target)
 
     def _dump_with_mysqldump(self, dump: str, target: Path, settings) -> None:
         database = settings.database
         command = [
             dump, f"--host={database.host}", f"--port={database.port}",
             f"--user={database.user}", "--single-transaction", "--routines",
-            "--default-character-set=utf8mb4", "--add-drop-table", database.name,
+            "--default-character-set=utf8mb4", "--add-drop-table",
+            # MySQL 8.0.21+ needs the PROCESS privilege to dump tablespaces,
+            # which the application user does not have and SmartPOS never uses.
+            "--no-tablespaces", database.name,
         ]
         env_password = {"MYSQL_PWD": database.password} if database.password else {}
         try:
@@ -231,7 +251,13 @@ class BackupService:
                 f"{CONFIRMATION} to go ahead.")
         if not dump_file.is_file():
             raise ValidationError(f"No such backup file: {dump_file}")
-        text = dump_file.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = dump_file.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            # Replacing bad bytes would restore silently corrupted names.
+            raise ValidationError(
+                f"{dump_file.name} is not valid UTF-8 text (byte {exc.start}); "
+                "it is not a SmartPOS backup, or it has been damaged.") from exc
         if "CREATE TABLE" not in text.upper():
             raise ValidationError(
                 f"{dump_file.name} does not look like a SmartPOS backup — it "
@@ -239,7 +265,13 @@ class BackupService:
 
         safety = (self.backup_dir()
                   / f"{FILE_PREFIX}before_restore_{datetime.now():%Y%m%d_%H%M%S}.sql")
-        self._dump_with_python(safety, get_settings())
+        try:
+            safety.parent.mkdir(parents=True, exist_ok=True)
+            self._dump_with_python(safety, get_settings())
+        except OSError as exc:
+            raise ValidationError(
+                f"The safety copy could not be written to {safety.parent}: "
+                f"{exc.strerror or exc}. Nothing was restored.") from exc
         log.info("Safety copy taken before restore: %s", safety)
 
         # Older backups, and mysqldump output, may still carry a DEFINER.
@@ -260,8 +292,11 @@ class BackupService:
                         raise DatabaseError(
                             f"The restore stopped at statement {number}: {exc}\n"
                             f"  {first}\n"
-                            f"The database was left as it was; the copy taken "
-                            f"beforehand is at {safety}.") from exc
+                            # DROP and CREATE commit on their own in MySQL, so
+                            # the statements before this one cannot be undone.
+                            f"The database is now only partly restored. Restore "
+                            f"the copy taken beforehand to put it back: {safety}"
+                        ) from exc
                 cursor.execute("SET FOREIGN_KEY_CHECKS = 1")
             finally:
                 cursor.close()

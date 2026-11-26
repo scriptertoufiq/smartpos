@@ -4,9 +4,9 @@ A desktop Point of Sale and Inventory Management System.
 Python + PyQt5 + MySQL. No web framework, no ORM — plain SQL through
 `mysql-connector-python`.
 
-> **Status: scaffold.** The structure, the database schema and the module
-> contracts are in place. The function bodies are not — every stub raises
-> `NotImplementedError`.
+> **Status: working.** Sales, held bills, returns, purchases, stock, customer
+> and supplier ledgers, reports, invoices and backup/restore are implemented
+> and covered by tests.
 
 ## Requirements
 
@@ -58,9 +58,12 @@ schema with `python scripts/init_db.py`.
 smartpos/
 ├── docker/mysql/
 │   ├── init/                  schema + seed, applied on first container start
-│   │   ├── 001_schema.sql     users, warehouses, categories, products, parties
-│   │   ├── 002_transactions.sql  purchase, sale, sale return, stock, payments
-│   │   └── 003_seed.sql       default warehouse, units, admin user, settings
+│   │   ├── 001_master_data.sql   users, warehouses, categories, products, parties
+│   │   ├── 002_transactions.sql  purchase, sale, sale return
+│   │   ├── 003_stock.sql         stock levels, movement ledger, transfers
+│   │   ├── 004_payments.sql      customer/supplier payments, document numbers
+│   │   ├── 005_seed.sql          default warehouse, units, admin user, settings
+│   │   └── 006_test_grants.sh    scratch schemas for the test suite
 │   └── my.cnf                 InnoDB, utf8mb4, READ-COMMITTED, strict mode
 ├── docs/
 │   ├── SYSTEM_DESIGN.md   the whole design: context, DFDs, sequences, UI, security
@@ -69,6 +72,9 @@ smartpos/
 │   └── ARCHITECTURE.md    layer rules and the data-consistency invariants
 ├── scripts/
 │   ├── init_db.py             apply the schema to a non-Docker MySQL
+│   ├── backup.py              back up / restore from the command line
+│   ├── manage_users.py        reset passwords, create accounts
+│   ├── demo_data.py           fill a database with sample data
 │   └── run_dev.sh             start db, wait, launch app
 ├── src/smartpos/
 │   ├── main.py                entry point  (python -m smartpos)
@@ -85,8 +91,8 @@ smartpos/
 
 ## Database
 
-20 tables today; the design in [docs/DATABASE.md](docs/DATABASE.md) proposes a
-21st (`document_sequences`). The ones that carry the most weight:
+22 tables, described in [docs/DATABASE.md](docs/DATABASE.md). The ones that
+carry the most weight:
 
 | Table | Holds |
 |---|---|
@@ -120,8 +126,22 @@ The dependency order that avoids rework:
 
 ## Development
 
+The database tests delete rows, so they run against `TEST_DB_NAME`
+(default `smartpos_test`), never `DB_NAME`. `tests/conftest.py` switches the
+name before anything connects and refuses to start if the two are equal.
+Create the test schema once:
+
 ```bash
-pytest                  # tests/test_structure.py checks every module imports
+docker compose exec db sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e \
+  "CREATE DATABASE IF NOT EXISTS smartpos_test; \
+   GRANT ALL PRIVILEGES ON smartpos_test.* TO \`$MYSQL_USER\`@\`%\`"'
+DB_NAME=smartpos_test python scripts/init_db.py
+```
+
+Then:
+
+```bash
+pytest                  # database tests skip if MySQL is not reachable
 ruff check src tests
 black src tests
 ```

@@ -166,7 +166,7 @@ def test_sales_totals_match_a_hand_written_query(ctx):
     """Acceptance criterion."""
     _sell(ctx, rice=3)
     _sell(ctx, rice=1, oil=2)
-    _sell(ctx, rice=5, tendered="0")              # a credit sale
+    _sell(ctx, rice=5, tendered="0", customer_id=ctx["customer"])  # a credit sale
 
     report = ctx["reports"].sales_report(TODAY, TODAY, ctx["warehouse"])
     expected_billed = _sql(
@@ -363,7 +363,7 @@ def test_every_listed_report_runs(ctx):
 
 def test_dashboard_summary(ctx):
     _sell(ctx, rice=3)
-    _sell(ctx, rice=2, tendered="0")             # on credit
+    _sell(ctx, rice=2, tendered="0", customer_id=ctx["customer"])  # on credit
 
     summary = ctx["reports"].dashboard_summary(TODAY, ctx["warehouse"])
     base = ctx["base"]["sales"]
@@ -496,3 +496,17 @@ def test_no_payment_row_points_at_a_document_that_is_gone(db):
         finally:
             cur.close()
     assert orphans == [], f"{len(orphans)} payment row(s) reference a deleted document"
+
+
+def test_excel_export_never_writes_a_formula(tmp_path):
+    """Names typed by users must not run as spreadsheet formulas."""
+    from openpyxl import load_workbook
+
+    from smartpos.reports.exporters import to_excel
+
+    path = to_excel("Dues", ["customer"], [{"customer": '=HYPERLINK("http://x","y")'}],
+                    tmp_path / "dues.xlsx")
+    sheet = load_workbook(path).active
+    cells = [c for row in sheet.iter_rows() for c in row
+             if isinstance(c.value, str) and c.value.startswith("=")]
+    assert cells and all(c.data_type == "s" for c in cells)

@@ -28,6 +28,7 @@ from smartpos.db.sale_return_repository import (
 from smartpos.db.sequence_repository import SequenceRepository
 from smartpos.db.user_repository import ActivityLogRepository
 from smartpos.services.auth_service import AuthService
+from smartpos.services.settlement import refresh_sale
 from smartpos.services.stock_service import StockService
 
 log = get_logger(__name__)
@@ -54,10 +55,44 @@ class ReturnableLine:
     sold: Decimal
     already_returned: Decimal
     unit_price: Decimal
+    # What the customer is still owed back if every remaining unit returns:
+    # the line's share of the grand total, less what was already refunded.
+    value_left: Decimal = ZERO
 
     @property
     def returnable(self) -> Decimal:
         return (self.sold - self.already_returned).quantize(QTY)
+
+    def refund_for(self, quantity: Decimal) -> Decimal:
+        """Money owed back for returning `quantity` of what remains."""
+        return refund_amount(self.value_left, self.returnable, quantity)
+
+
+def line_value(line_total: Decimal, subtotal: Decimal, grand_total: Decimal) -> Decimal:
+    """What the customer actually paid for one sold line.
+
+    `line_total` already has the line discount and line tax applied. The bill
+    discount and bill tax are shared across lines in proportion to their value,
+    which is the ratio grand_total / subtotal.
+    """
+    if subtotal <= ZERO:
+        return ZERO
+    return (line_total * grand_total / subtotal).quantize(MONEY)
+
+
+def refund_amount(value_left: Decimal, returnable: Decimal,
+                  quantity: Decimal) -> Decimal:
+    """Pro-rata share of `value_left` for `quantity` of `returnable` units.
+
+    Returning everything that remains refunds exactly what is left, so
+    rounding across several partial returns never adds up to more than was paid.
+    """
+    value_left = max(ZERO, value_left)
+    if returnable <= ZERO or quantity <= ZERO:
+        return ZERO
+    if quantity >= returnable:
+        return value_left.quantize(MONEY)
+    return (value_left * quantity / returnable).quantize(MONEY)
 
 
 @dataclass
@@ -116,14 +151,19 @@ class SaleReturnService:
                 "sale can be returned against.")
 
         already = self._repo.returned_per_line(sale_id)
+        refunded = self._repo.refunded_per_line(sale_id)
+        subtotal = Decimal(str(sale["subtotal"]))
+        grand_total = Decimal(str(sale["grand_total"]))
         lines = []
         for item in self._sale_items.for_sale(sale_id):
+            paid = line_value(Decimal(str(item["line_total"])), subtotal, grand_total)
             lines.append(ReturnableLine(
                 sale_item_id=item["id"], product_id=item["product_id"],
                 sku=item["sku"], product_name=item["product_name"],
                 sold=Decimal(str(item["quantity"])),
                 already_returned=already.get(item["id"], ZERO),
-                unit_price=Decimal(str(item["unit_price"]))))
+                unit_price=Decimal(str(item["unit_price"])),
+                value_left=paid - refunded.get(item["id"], ZERO)))
         return lines
 
     def total_returned(self, sale_id: int) -> Decimal:
@@ -155,6 +195,11 @@ class SaleReturnService:
             raise ValidationError("Choose at least one line to return.")
 
         with transaction() as conn:
+            # Lock the sale itself. Locking only existing return rows (below)
+            # leaves the first return against an invoice unguarded: with none
+            # yet, nothing is locked and two managers could both pass the check.
+            if self._sales.lock(draft.sale_id, conn) is None:
+                raise ValidationError("That sale no longer exists.")
             sale = self._sales.get(draft.sale_id, conn)
             if sale is None:
                 raise ValidationError("That sale no longer exists.")
@@ -166,8 +211,11 @@ class SaleReturnService:
             # Lock every existing return row for this sale, then re-read the
             # totals. A second manager working the same invoice waits here.
             already = self._repo.lock_returned_per_line(draft.sale_id, conn)
+            refunded = self._repo.refunded_per_line(draft.sale_id, conn)
             sold = {item["id"]: item for item in
                     self._sale_items.for_sale(draft.sale_id, conn)}
+            subtotal = Decimal(str(sale["subtotal"]))
+            grand_total = Decimal(str(sale["grand_total"]))
 
             total = ZERO
             prepared = []
@@ -191,10 +239,24 @@ class SaleReturnService:
                            if already.get(sale_item_id) else "")
                         + f". Cannot return {plain(quantity)}.")
 
-                unit_price = Decimal(str(item["unit_price"]))
-                line_total = (quantity * unit_price).quantize(MONEY)
+                # Refund what was actually paid: net of the line discount and
+                # of this line's share of the bill discount, plus its tax.
+                paid = line_value(Decimal(str(item["line_total"])),
+                                  subtotal, grand_total)
+                line_total = refund_amount(
+                    paid - refunded.get(sale_item_id, ZERO), remaining, quantity)
+                unit_price = (line_total / quantity).quantize(MONEY)
                 total += line_total
                 prepared.append((item, quantity, unit_price, line_total))
+
+            if draft.refund_method == REFUND_CASH and total > ZERO:
+                parts = self._sales.settlement(draft.sale_id, conn)
+                received = (parts["paid"] - parts["refunded"]).quantize(MONEY)
+                if total > received:
+                    raise ValidationError(
+                        f"{sale['invoice_no']} has had {max(ZERO, received)} paid "
+                        f"against it, so {total} cannot be handed back in cash. "
+                        "Use a due adjustment to reduce what the customer owes.")
 
             warehouse_id = draft.warehouse_id or sale["warehouse_id"]
             reference_no = self._sequences.allocate("sale_return", conn)
@@ -236,6 +298,8 @@ class SaleReturnService:
                     "reference_type": "sale_return", "reference_id": return_id,
                     "user_id": actor.id, "paid_at": datetime.now(),
                     "note": None}, conn)
+
+            refresh_sale(self._sales, draft.sale_id, conn)
 
             self._audit.record(actor.id, "sale_return.create", "sale_returns",
                                return_id, {"reference_no": reference_no,

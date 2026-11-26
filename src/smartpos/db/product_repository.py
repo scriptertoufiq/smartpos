@@ -50,8 +50,9 @@ class ProductRepository(BaseRepository):
         if active_only:
             sql.append("AND p.is_active = 1")
         if category_id is not None:
-            sql.append("AND p.category_id = %s")
-            params.append(category_id)
+            # A parent category includes its sub-categories' products.
+            sql.append("AND (p.category_id = %s OR c.parent_id = %s)")
+            params.extend([category_id, category_id])
         if term:
             sql.append("AND (p.name LIKE %s OR p.sku LIKE %s OR p.barcode = %s)")
             like = f"%{term}%"

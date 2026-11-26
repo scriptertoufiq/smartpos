@@ -232,6 +232,17 @@ def test_search_can_filter_by_category(svc):
     assert [p.sku for p in found] == [f"{SKU}18"]
 
 
+def test_filtering_by_a_parent_category_includes_its_sub_categories(svc):
+    cats = CategoryService(svc._auth)
+    parent = cats.create("ZZCAT Grocery")
+    child = cats.create("ZZCAT Rice", parent)
+    svc.create(f"{SKU}21", "Loose rice", category_id=child)
+    svc.create(f"{SKU}22", "Grocery item", category_id=parent)
+    found = {p.sku for p in svc.search("", category_id=parent)}
+    assert found == {f"{SKU}21", f"{SKU}22"}
+    assert [p.sku for p in svc.search("", category_id=child)] == [f"{SKU}21"]
+
+
 def test_search_hides_disabled_products_by_default(svc):
     pid = svc.create(f"{SKU}20", "Discontinued")
     svc.deactivate(pid)

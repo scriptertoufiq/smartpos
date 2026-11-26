@@ -19,9 +19,11 @@ from smartpos.core.exceptions import ValidationError
 from smartpos.core.logging import get_logger
 from smartpos.db.connection import transaction
 from smartpos.db.party_repository import CustomerPaymentRepository, CustomerRepository
+from smartpos.db.sale_repository import SaleRepository
 from smartpos.db.user_repository import ActivityLogRepository
 from smartpos.models.customer import Customer
 from smartpos.services.auth_service import AuthService
+from smartpos.services.settlement import customer_due, refresh_sale, sale_outstanding
 
 log = get_logger(__name__)
 
@@ -47,6 +49,7 @@ class CustomerService:
     def __init__(self, auth: AuthService | None = None) -> None:
         self._repo = CustomerRepository()
         self._payments = CustomerPaymentRepository()
+        self._sales = SaleRepository()
         self._audit = ActivityLogRepository()
         self._auth = auth
 
@@ -155,24 +158,51 @@ class CustomerService:
             raise ValidationError(f"Unknown payment method {method!r}.")
 
         with transaction() as conn:
-            customer = self._repo.get(customer_id, conn)
+            # The customer lock serialises every collection for this customer,
+            # whether general (here) or against one invoice (SaleService).
+            customer = self._repo.lock(customer_id, conn)
             if customer is None:
                 raise ValidationError("That customer no longer exists.")
 
-            outstanding = self.due_balance(customer_id)
+            outstanding = customer_due(self._repo.balance_parts(customer_id, conn))
             if amount > outstanding:
                 raise ValidationError(
                     f"{customer['name']} owes {outstanding}. Collecting "
                     f"{amount} would leave the shop holding money it cannot "
                     "account for — record the extra as a sale instead.")
 
-            payment_id = self._payments.insert(
-                {"customer_id": customer_id, "direction": "in", "amount": amount,
-                 "method": method, "reference_type": None, "reference_id": None,
-                 "user_id": actor.id, "paid_at": datetime.now(),
-                 "note": (note or "").strip() or None}, conn)
+            # Settle the oldest unpaid invoices first, one linked payment row
+            # each, so every sale's paid figure and status stay true. Whatever
+            # is left over goes against the opening balance, unlinked.
+            note = (note or "").strip() or None
+            remaining = amount
+            payment_ids: list[int] = []
+            for sale in self._sales.lock_open_for_customer(customer_id, conn):
+                if remaining <= ZERO:
+                    break
+                owed = max(ZERO, sale_outstanding(self._sales.settlement(sale["id"], conn)))
+                take = min(owed, remaining)
+                if take <= ZERO:
+                    refresh_sale(self._sales, sale["id"], conn)
+                    continue
+                payment_ids.append(self._payments.insert(
+                    {"customer_id": customer_id, "direction": "in", "amount": take,
+                     "method": method, "reference_type": "sale",
+                     "reference_id": sale["id"], "user_id": actor.id,
+                     "paid_at": datetime.now(), "note": note}, conn))
+                refresh_sale(self._sales, sale["id"], conn)
+                remaining -= take
+            if remaining > ZERO:
+                payment_ids.append(self._payments.insert(
+                    {"customer_id": customer_id, "direction": "in",
+                     "amount": remaining, "method": method,
+                     "reference_type": None, "reference_id": None,
+                     "user_id": actor.id, "paid_at": datetime.now(),
+                     "note": note}, conn))
+            payment_id = payment_ids[0]
             self._audit.record(actor.id, "customer.collect_due", "customers",
-                               customer_id, {"amount": str(amount), "method": method}, conn)
+                               customer_id, {"amount": str(amount), "method": method,
+                                             "payments": payment_ids}, conn)
         log.info("Collected %s from %s", amount, customer["name"])
         return payment_id
 

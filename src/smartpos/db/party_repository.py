@@ -32,6 +32,16 @@ class _PartyRepository(BaseRepository):
         return self.fetch_one(
             f"SELECT {self.columns} FROM {self.table} WHERE id = %s", (party_id,), conn)
 
+    def lock(self, party_id: int, conn: Any) -> Row | None:
+        """Read the party holding a row lock: serialises every payment to it.
+
+        Taken before any invoice lock, always in that order, so a collection
+        and an invoice payment for the same party cannot deadlock.
+        """
+        return self.fetch_one(
+            f"SELECT {self.columns} FROM {self.table} WHERE id = %s FOR UPDATE",
+            (party_id,), conn)
+
     def search(self, term: str, limit: int = 50, active_only: bool = True,
                conn: Any = None) -> list[Row]:
         sql = [f"SELECT {self.columns} FROM {self.table} WHERE 1 = 1"]

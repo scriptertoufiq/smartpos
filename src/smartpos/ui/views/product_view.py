@@ -29,7 +29,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from smartpos.config import get_settings
+from smartpos.ui.currency import currency_symbol
 from smartpos.core.exceptions import SmartPOSError
 from smartpos.core.logging import get_logger
 from smartpos.models.product import Product
@@ -174,7 +174,7 @@ The list and the create/edit form are two pages of one screen; see
     def _build_form(self) -> QWidget:
         card = FormCard(save_text="Save product")
         self.card = card
-        symbol = get_settings().currency_symbol
+        symbol = currency_symbol()
 
         self.f_sku = card.add_row("SKU", QLineEdit())
         self.f_sku.setPlaceholderText("RICE-5KG \u2014 no spaces")
@@ -207,7 +207,17 @@ The list and the create/edit form are two pages of one screen; see
 
     # ------------------------------------------------------------- helpers
 
+    def showEvent(self, event) -> None:
+        """Reload the category filter whenever this screen comes to the front.
+
+        The main window builds each screen once and keeps it, so a filter
+        filled only at build time never shows categories added afterwards.
+        """
+        self._load_categories()
+        super().showEvent(event)
+
     def _load_categories(self) -> None:
+        keep = self.category_filter.currentData()
         self.category_filter.blockSignals(True)
         self.category_filter.clear()
         self.category_filter.addItem("All categories", None)
@@ -216,6 +226,9 @@ The list and the create/edit form are two pages of one screen; see
                 self.category_filter.addItem(("    " * (depth - 1)) + cat.name, cat.id)
         except Exception:
             log.exception("Could not load categories for the filter")
+        # Keep what was chosen; a category deleted meanwhile falls back to All.
+        index = self.category_filter.findData(keep) if keep is not None else 0
+        self.category_filter.setCurrentIndex(index if index >= 0 else 0)
         self.category_filter.blockSignals(False)
 
     def _selected(self) -> list[Product]:

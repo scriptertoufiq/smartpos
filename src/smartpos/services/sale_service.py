@@ -30,6 +30,12 @@ from smartpos.db.sale_repository import SaleItemRepository, SaleRepository
 from smartpos.db.sequence_repository import SequenceRepository
 from smartpos.db.user_repository import ActivityLogRepository
 from smartpos.services.auth_service import AuthService
+from smartpos.services.settlement import (
+    customer_due,
+    refresh_sale,
+    sale_outstanding,
+    status_for,
+)
 from smartpos.services.stock_service import StockService
 
 log = get_logger(__name__)
@@ -148,12 +154,21 @@ class SaleService:
 
     # ------------------------------------------------------------ completing
 
-    def create(self, draft: SaleDraft) -> int:
-        """Complete a sale: save it, deduct stock, record the tender."""
+    def create(self, draft: SaleDraft, replaces_held: int | None = None) -> int:
+        """Complete a sale: save it, deduct stock, record the tender.
+
+        `replaces_held` is the held bill this cart was resumed from. It is
+        discarded inside the same transaction, so a sale that fails (say, for
+        want of stock) leaves the held bill exactly where it was.
+        """
         actor = self._require()
         self._validate(draft)
 
         with transaction() as conn:
+            self._check_credit(draft.customer_id, draft.applied,
+                               draft.grand_total, conn)
+            if replaces_held is not None:
+                self._discard_held(replaces_held, conn, actor)
             sale_id = self._write_sale(draft, conn, actor, status=SaleStatus.COMPLETED)
 
         log.info("Sale %s completed: %d line(s), total %s",
@@ -161,7 +176,7 @@ class SaleService:
                  draft.grand_total)
         return sale_id
 
-    def hold(self, draft: SaleDraft) -> int:
+    def hold(self, draft: SaleDraft, replaces_held: int | None = None) -> int:
         """Park an unfinished cart so the counter is not blocked.
 
         A held bill touches no stock -- the goods are still on the shelf. It
@@ -174,6 +189,8 @@ class SaleService:
         self._validate(draft, require_payment=False)
 
         with transaction() as conn:
+            if replaces_held is not None:
+                self._discard_held(replaces_held, conn, actor)
             reference = self._sequences.allocate("hold", conn)
             sale_id = self._insert_header(draft, conn, actor, reference,
                                           SaleStatus.HELD, applied=ZERO)
@@ -199,8 +216,12 @@ class SaleService:
         """Turn a held bill into a real sale: allocate an invoice, deduct stock."""
         actor = self._require()
 
+        self._check_method(payment_method)
+
         with transaction() as conn:
-            held = self._repo.get(sale_id, conn)
+            # Lock before checking the status: two tills resuming the same bill
+            # must not both see 'held' and both deduct the stock.
+            held = self._repo.lock(sale_id, conn)
             if held is None:
                 raise ValidationError("That held bill no longer exists.")
             if held["status"] != str(SaleStatus.HELD):
@@ -208,10 +229,17 @@ class SaleService:
                     f"{held['invoice_no']} has already been {held['status']}.")
 
             items = self._items.for_sale(sale_id, conn)
+            for item in items:
+                product = self._products.get(item["product_id"], conn)
+                if product is None or not product["is_active"]:
+                    raise ValidationError(
+                        f"{item['product_name']} has been disabled since the "
+                        "bill was held and cannot be sold.")
             grand_total = Decimal(str(held["grand_total"]))
             tendered = self._money(tendered, "Tendered")
             applied = min(tendered, grand_total).quantize(MONEY)
             change = max(ZERO, tendered - grand_total).quantize(MONEY)
+            self._check_credit(held["customer_id"], applied, grand_total, conn)
 
             invoice_no = self._sequences.allocate("sale", conn)
             self._repo.update(sale_id, {
@@ -243,17 +271,24 @@ class SaleService:
         """Discard a held bill. No stock was ever taken, so nothing reverses."""
         actor = self._require()
         with transaction() as conn:
-            held = self._repo.get(sale_id, conn)
-            if held is None:
+            self._discard_held(sale_id, conn, actor, missing_ok=True)
+
+    def _discard_held(self, sale_id: int, conn, actor, missing_ok: bool = False) -> None:
+        held = self._repo.lock(sale_id, conn)
+        if held is None:
+            if missing_ok:
                 return
-            if held["status"] != str(SaleStatus.HELD):
-                raise ValidationError(
-                    "Only a held bill can be discarded. A completed sale is "
-                    "corrected with a return.")
-            self._items.delete_for_sale(sale_id, conn)
-            self._repo.delete(sale_id, conn)
-            self._audit.record(actor.id, "sale.discard_held", "sales", None,
-                               {"reference": held["invoice_no"]}, conn)
+            raise ValidationError(
+                "The held bill this cart came from no longer exists; another "
+                "counter may have completed it.")
+        if held["status"] != str(SaleStatus.HELD):
+            raise ValidationError(
+                "Only a held bill can be discarded. A completed sale is "
+                "corrected with a return.")
+        self._items.delete_for_sale(sale_id, conn)
+        self._repo.delete(sale_id, conn)
+        self._audit.record(actor.id, "sale.discard_held", "sales", None,
+                           {"reference": held["invoice_no"]}, conn)
 
     def record_payment(self, sale_id: int, amount: Decimal | str | float,
                        method: str = "cash") -> None:
@@ -264,27 +299,34 @@ class SaleService:
             raise ValidationError("Enter an amount to collect.")
 
         with transaction() as conn:
-            sale = self._repo.get(sale_id, conn)
+            header = self._repo.get(sale_id, conn)
+            if header is None:
+                raise ValidationError("That sale no longer exists.")
+            # Customer first, then the sale: the same order a due collection
+            # takes, so the two cannot deadlock, and neither sees stale totals.
+            self._customers.lock(header["customer_id"], conn)
+            sale = self._repo.lock(sale_id, conn)
             if sale is None:
                 raise ValidationError("That sale no longer exists.")
             if sale["status"] != str(SaleStatus.COMPLETED):
                 raise ValidationError("Only a completed sale can take a payment.")
 
-            grand_total = Decimal(str(sale["grand_total"]))
-            already = self._repo.paid_total(sale_id, conn)
-            outstanding = (grand_total - already).quantize(MONEY)
+            outstanding = max(ZERO, sale_outstanding(self._repo.settlement(sale_id, conn)))
             if amount > outstanding:
                 raise ValidationError(
-                    f"{sale['invoice_no']} has {outstanding} left to pay. "
+                    f"{header['invoice_no']} has {outstanding} left to pay. "
                     f"Collecting {amount} would overpay by {amount - outstanding}.")
+            # A general collection taken before invoices were linked may have
+            # already covered this sale; never push the customer into credit.
+            due = customer_due(self._customers.balance_parts(sale["customer_id"], conn))
+            if amount > due:
+                raise ValidationError(
+                    f"{header['customer_name']} owes {max(ZERO, due)} in total. "
+                    f"Collecting {amount} would overpay them.")
 
             self._record_tender(sale["customer_id"], sale_id, amount, method,
                                 actor, conn)
-            paid = (already + amount).quantize(MONEY)
-            self._repo.update(sale_id, {
-                "paid_amount": paid,
-                "payment_status": str(self._status_for(paid, grand_total)),
-            }, conn)
+            refresh_sale(self._repo, sale_id, conn)
             self._audit.record(actor.id, "sale.payment", "sales", sale_id,
                                {"amount": str(amount)}, conn)
 
@@ -361,6 +403,9 @@ class SaleService:
             if product is None:
                 raise ValidationError(
                     f"A product on the bill no longer exists (#{line.product_id}).")
+            if not product["is_active"]:
+                raise ValidationError(
+                    f"{product['name']} is disabled and cannot be sold.")
             line.unit_cost = Decimal(str(product["purchase_price"]))
         return draft.lines
 
@@ -374,6 +419,19 @@ class SaleService:
             "reference_type": "sale", "reference_id": sale_id,
             "user_id": actor.id, "paid_at": datetime.now(), "note": None}, conn)
 
+    def _check_credit(self, customer_id: int | None, applied: Decimal,
+                      grand_total: Decimal, conn) -> None:
+        """A bill left unpaid must belong to someone who can be asked for it.
+
+        Debt on the walk-in customer is debt nobody can collect.
+        """
+        if applied >= grand_total:
+            return
+        if customer_id is None or customer_id == self._walk_in_id(conn):
+            raise ValidationError(
+                f"{grand_total - applied:,.2f} would be left unpaid. Take the "
+                "full amount, or choose a named customer to sell on credit.")
+
     def _walk_in_id(self, conn) -> int:
         row = self._customers.get_walk_in(conn)
         if row is None:
@@ -381,9 +439,15 @@ class SaleService:
                 "The walk-in customer row is missing; a counter sale needs it.")
         return row["id"]
 
+    @staticmethod
+    def _check_method(method: str) -> None:
+        if method not in {str(m) for m in PaymentMethod}:
+            raise ValidationError(f"Unknown payment method {method!r}.")
+
     def _validate(self, draft: SaleDraft, require_payment: bool = True) -> None:
         if not draft.lines:
             raise ValidationError("The cart is empty.")
+        self._check_method(draft.payment_method)
         if draft.discount_type not in ("fixed", "percent"):
             raise ValidationError(f"Unknown discount type {draft.discount_type!r}.")
 
@@ -417,11 +481,7 @@ class SaleService:
 
     @staticmethod
     def _status_for(paid: Decimal, grand_total: Decimal) -> PaymentStatus:
-        if paid <= ZERO:
-            return PaymentStatus.DUE
-        if paid >= grand_total:
-            return PaymentStatus.PAID
-        return PaymentStatus.PARTIAL
+        return status_for(paid, grand_total)
 
     def _require(self):
         if self._auth is None:

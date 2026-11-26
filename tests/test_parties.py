@@ -327,6 +327,50 @@ def test_the_ledger_lists_every_movement(services):
     assert sorted(kinds) == ["Payment", "Return", "Sale"]
 
 
+def _payment_status(sale_id: int) -> tuple[str, Decimal]:
+    with connection.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT payment_status, paid_amount FROM sales WHERE id = %s",
+                    (sale_id,))
+        status, paid = cur.fetchone()
+        cur.close()
+    return status, Decimal(str(paid))
+
+
+def _mark_due(sale_id: int) -> None:
+    with connection.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute("UPDATE sales SET payment_status = 'due', paid_amount = 0 "
+                    "WHERE id = %s", (sale_id,))
+        cur.close()
+
+
+def test_a_collection_settles_the_oldest_invoices(services):
+    customers, _ = services
+    cid = customers.create(f"{MARK}Allocate")
+    first = _record_sale(cid, "300.00", f"{MARK}INV20")
+    second = _record_sale(cid, "500.00", f"{MARK}INV21")
+    _mark_due(first)
+    _mark_due(second)
+    customers.collect_due(cid, "400.00")
+    assert _payment_status(first) == ("paid", Decimal("300.00"))
+    assert _payment_status(second) == ("partial", Decimal("100.00"))
+    assert customers.due_balance(cid) == Decimal("400.00")
+
+
+def test_a_collected_invoice_cannot_be_collected_again(services):
+    """The two payment screens must not both take the same debt."""
+    from smartpos.services.sale_service import SaleService
+    customers, _ = services
+    cid = customers.create(f"{MARK}Twice")
+    sale = _record_sale(cid, "1000.00", f"{MARK}INV22")
+    _mark_due(sale)
+    customers.collect_due(cid, "1000.00")
+    with pytest.raises(ValidationError, match="overpay"):
+        SaleService(customers._auth).record_payment(sale, "1000.00")
+    assert customers.due_balance(cid) == Decimal("0.00")
+
+
 # --------------------------------------------------------------- suppliers
 
 def test_supplier_create_and_search(services):

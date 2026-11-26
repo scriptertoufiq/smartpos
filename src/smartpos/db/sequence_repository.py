@@ -54,9 +54,13 @@ class SequenceRepository(BaseRepository):
                 (doc_type,), conn)
             prefix = previous["prefix"] if previous else DEFAULT_PREFIXES.get(doc_type, "")
             padding = previous["padding"] if previous else 6
+            # Two counters can both reach here for the year's first document.
+            # The loser's insert waits on the winner's key lock and then becomes
+            # a no-op, instead of failing with a duplicate key.
             self.execute(
                 "INSERT INTO document_sequences (doc_type, period, prefix, "
-                "next_number, padding) VALUES (%s, %s, %s, 1, %s)",
+                "next_number, padding) VALUES (%s, %s, %s, 1, %s) "
+                "ON DUPLICATE KEY UPDATE next_number = next_number",
                 (doc_type, period, prefix, padding), conn)
             row = self.fetch_one(
                 "SELECT prefix, next_number, padding FROM document_sequences "

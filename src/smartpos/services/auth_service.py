@@ -7,6 +7,8 @@ a control.
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 from smartpos.core.constants import Role
@@ -35,6 +37,40 @@ MANAGE_USERS = "user.manage"
 # Deliberately identical for "no such user" and "wrong password": telling them
 # apart hands an attacker a list of valid usernames.
 _BAD_CREDENTIALS = "Incorrect username or password."
+
+# After this many wrong passwords in a row, a username is locked out for a
+# while, and the wait doubles with each further failure (capped). Kept in
+# memory: it slows guessing at this terminal's login screen.
+MAX_FAILURES = 5
+LOCKOUT_SECONDS = 30
+MAX_LOCKOUT_SECONDS = 15 * 60
+_failures: dict[str, tuple[int, float]] = {}      # username -> (count, locked until)
+_failures_lock = threading.Lock()
+
+
+def _check_lockout(key: str) -> None:
+    with _failures_lock:
+        _count, until = _failures.get(key, (0, 0.0))
+    wait = until - time.monotonic()
+    if wait > 0:
+        raise AuthenticationError(
+            f"Too many wrong passwords. Try again in {int(wait) + 1} seconds.")
+
+
+def _record_failure(key: str) -> None:
+    with _failures_lock:
+        count, until = _failures.get(key, (0, 0.0))
+        count += 1
+        if count >= MAX_FAILURES:
+            delay = min(LOCKOUT_SECONDS * 2 ** (count - MAX_FAILURES),
+                        MAX_LOCKOUT_SECONDS)
+            until = time.monotonic() + delay
+        _failures[key] = (count, until)
+
+
+def _clear_failures(key: str) -> None:
+    with _failures_lock:
+        _failures.pop(key, None)
 
 
 def _to_model(row: dict[str, Any]) -> User:
@@ -72,15 +108,21 @@ class AuthService:
         if not username or not password:
             raise AuthenticationError(_BAD_CREDENTIALS)
 
+        key = username.lower()
+        _check_lockout(key)
+
         row = self._users.get_by_username(username)
         if row is None:
             # Hash anyway so a missing user is not measurably faster to reject.
             verify_password(password, "$2b$12$" + "." * 53)
+            _record_failure(key)
             raise AuthenticationError(_BAD_CREDENTIALS)
 
         if not verify_password(password, row["password_hash"]):
             log.warning("Failed login for %r", username)
+            _record_failure(key)
             raise AuthenticationError(_BAD_CREDENTIALS)
+        _clear_failures(key)
 
         if not row["is_active"]:
             raise AuthenticationError(
@@ -125,11 +167,28 @@ class AuthService:
         """Raise PermissionDenied unless the current user holds `permission`."""
         if self._current is None:
             raise PermissionDenied("You must sign in first.")
+        self._refresh_current()
         if not has_permission(self._current.role, permission):
             raise PermissionDenied(
                 f"A {self._current.role} account cannot perform this action."
             )
         return self._current
+
+    def _refresh_current(self) -> None:
+        """Re-read the signed-in account before any write.
+
+        An admin may disable the account or change its role while this
+        terminal is still signed in; that has to take effect at once, not at
+        the next sign-in.
+        """
+        row = self._users.get(self._current.id)
+        if row is None or not row["is_active"]:
+            log.warning("Session ended: %s was disabled or removed",
+                        self._current.username)
+            self._current = None
+            raise PermissionDenied(
+                "This account has been disabled. Ask an administrator to enable it.")
+        self._current = _to_model(row)
 
     # ------------------------------------------------------------ user CRUD
     # Every method below is admin-only.
