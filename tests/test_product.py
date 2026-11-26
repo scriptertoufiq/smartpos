@@ -392,6 +392,79 @@ def test_export_then_import_round_trips(svc, tmp_path):
     assert "Round trip" in text and "sku,name,barcode" in text
 
 
+def test_an_update_only_changes_the_columns_in_the_file(svc, tmp_path):
+    """A price-only file must not wipe the barcode, unit and cost."""
+    pid = svc.create(f"{SKU}G1", "Keeps its data", barcode="12345678",
+                     unit_id=1, purchase_price="40", sale_price="50")
+    path = tmp_path / "prices.csv"
+    path.write_text(f"sku,name,sale_price\n{SKU}G1,Keeps its data,55\n",
+                    encoding="utf-8")
+    assert svc.import_csv(path, update_existing=True).updated == 1
+    p = svc.get(pid)
+    assert p.sale_price == Decimal("55.00")
+    assert p.barcode == "12345678" and p.unit_id == 1
+    assert p.purchase_price == Decimal("40.00")
+
+
+def test_a_sub_category_is_found_by_its_path(svc, tmp_path):
+    cats = CategoryService(svc._auth)
+    grocery = cats.create("ZZCAT Grocery2")
+    wholesale = cats.create("ZZCAT Wholesale2")
+    rice_g = cats.create("ZZCAT Rice2", grocery)
+    cats.create("ZZCAT Rice2", wholesale)
+    path = tmp_path / "paths.csv"
+    path.write_text("sku,name,category\n"
+                    f"{SKU}H1,By path,ZZCAT Grocery2 > ZZCAT Rice2\n"
+                    f"{SKU}H2,Bare and ambiguous,ZZCAT Rice2\n", encoding="utf-8")
+    result = svc.import_csv(path)
+    assert result.imported == 1
+    assert svc.get_by_sku(f"{SKU}H1").category_id == rice_g
+    assert "more than one category" in result.failed[0][1]
+
+
+def test_export_writes_sub_categories_as_paths(svc, tmp_path):
+    cats = CategoryService(svc._auth)
+    child = cats.create("ZZCAT Leaf", cats.create("ZZCAT Branch"))
+    svc.create(f"{SKU}H3", "Exported with path", category_id=child)
+    out = tmp_path / "export.csv"
+    svc.export_csv(out)
+    assert "ZZCAT Branch > ZZCAT Leaf" in out.read_text(encoding="utf-8")
+
+
+def test_a_non_utf8_file_gets_a_clear_message(svc, tmp_path):
+    path = tmp_path / "excel.csv"
+    path.write_bytes("sku,name\nX1,Caf\xe9\n".encode("cp1252"))
+    with pytest.raises(ValidationError, match="CSV UTF-8"):
+        svc.import_csv(path)
+
+
+# Pure parsing; runs without a database.
+
+def test_category_lookup_handles_paths_and_ambiguity():
+    from smartpos.services.product_service import _AMBIGUOUS, _category_index, _path_key
+    rows = [{"id": 1, "parent_id": None, "name": "Grocery"},
+            {"id": 2, "parent_id": None, "name": "Wholesale"},
+            {"id": 3, "parent_id": 1, "name": "Rice"},
+            {"id": 4, "parent_id": 2, "name": "Rice"},
+            {"id": 5, "parent_id": 1, "name": "Oil"}]
+    paths, lookup = _category_index(rows)
+    assert paths[3] == "Grocery > Rice"
+    assert lookup[_path_key("grocery›rice")] == 3
+    assert lookup[_path_key("Rice")] == _AMBIGUOUS
+    assert lookup[_path_key("oil")] == 5
+    assert lookup[_path_key("Grocery")] == 1
+
+
+def test_money_parsing_from_a_spreadsheet():
+    parse = ProductService._money
+    assert parse("1,250.50", "sale_price", 2) == Decimal("1250.50")
+    for bad in ("NaN", "Infinity", "12,5"):
+        with pytest.raises(ValidationError, match="number"):
+            parse(bad, "sale_price", 2)
+    with pytest.raises(ValidationError, match="exceed"):
+        parse("150", "tax_rate", 2)
+
+
 # ------------------------------------------------------------ authorisation
 
 def test_reads_work_without_a_session(db):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import io
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -29,6 +31,46 @@ CSV_COLUMNS = [
     "sku", "name", "barcode", "category", "unit",
     "purchase_price", "sale_price", "tax_rate", "reorder_level",
 ]
+
+
+CATEGORY_SEPARATOR = " > "
+_AMBIGUOUS = -1
+# Largest values the columns hold: DECIMAL(12,2), DECIMAL(5,2), DECIMAL(12,3).
+_LIMITS = {"purchase_price": Decimal("9999999999.99"),
+           "sale_price": Decimal("9999999999.99"),
+           "tax_rate": Decimal("100"),
+           "reorder_level": Decimal("999999999.999")}
+_THOUSANDS = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
+
+
+def _path_key(text: str) -> str:
+    """'Grocery>rice', 'Grocery › Rice' and 'grocery > rice' are one key."""
+    parts = re.split(r"\s*[>›]\s*", text.strip())
+    return " > ".join(" ".join(p.split()).lower() for p in parts if p)
+
+
+def _category_index(rows: list[dict]) -> tuple[dict[int, str], dict[str, int]]:
+    """Display path per category id, and a lookup from what a file may say.
+
+    A sub-category is found by its full path. A bare name works too when only
+    one category carries it; when several do, it maps to _AMBIGUOUS.
+    """
+    by_id = {r["id"]: r for r in rows}
+    paths: dict[int, str] = {}
+    lookup: dict[str, int] = {}
+    for cid, r in by_id.items():
+        parent = by_id.get(r["parent_id"]) if r["parent_id"] else None
+        paths[cid] = (parent["name"] + CATEGORY_SEPARATOR + r["name"]
+                      if parent else r["name"])
+        lookup[_path_key(paths[cid])] = cid
+    bare: dict[str, list[int]] = {}
+    for cid, r in by_id.items():
+        bare.setdefault(_path_key(r["name"]), []).append(cid)
+    for key, ids in bare.items():
+        if key in lookup:              # a top-level name is its own full path
+            continue
+        lookup[key] = ids[0] if len(ids) == 1 else _AMBIGUOUS
+    return paths, lookup
 
 
 @dataclass
@@ -251,6 +293,9 @@ class ProductService:
 
     def export_csv(self, path: Path, active_only: bool = False) -> int:
         rows = self._repo.list_all(active_only)
+        # "Grocery > Rice", not "Rice": names are unique only under a parent,
+        # and the import must read back exactly the same category.
+        paths, _lookup = _category_index(self._categories.list_all())
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
@@ -260,7 +305,7 @@ class ProductService:
                     "sku": r["sku"],
                     "name": r["name"],
                     "barcode": r["barcode"] or "",
-                    "category": r.get("category_name") or "",
+                    "category": paths.get(r["category_id"], ""),
                     "unit": r.get("unit_name") or "",
                     "purchase_price": r["purchase_price"],
                     "sale_price": r["sale_price"],
@@ -276,70 +321,93 @@ class ProductService:
         Each row is its own transaction, so one bad row does not undo the rows
         before it. The result names every row that failed and why.
         """
-        self._require()
+        actor = self._require()
         if not path.is_file():
             raise ValidationError(f"No such file: {path}")
 
         result = ImportResult()
-        categories = {c["name"].lower(): c["id"] for c in self._categories.list_all()}
+        _paths, categories = _category_index(self._categories.list_all())
         units = {}
         for u in self._units.list_all():
             units[u["short_name"].lower()] = u["id"]
             units[u["name"].lower()] = u["id"]
 
-        with path.open(newline="", encoding="utf-8-sig") as handle:
-            reader = csv.DictReader(handle)
-            missing = {"sku", "name"} - set(h.strip().lower() for h in (reader.fieldnames or []))
-            if missing:
-                raise ValidationError(
-                    f"The file needs at least a 'sku' and a 'name' column; "
-                    f"missing {', '.join(sorted(missing))}.")
+        try:
+            text = path.read_bytes().decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValidationError(
+                f"{path.name} is not UTF-8 text (byte {exc.start}). In Excel, "
+                "save it with File › Save As › “CSV UTF-8”.") from exc
 
-            for line_no, raw in enumerate(reader, start=2):   # row 1 is the header
-                row = {(k or "").strip().lower(): (v or "").strip()
-                       for k, v in raw.items()}
-                try:
-                    self._import_row(row, categories, units, update_existing, result)
-                except ValidationError as exc:
-                    result.failed.append((line_no, str(exc)))
-                except Exception as exc:                       # noqa: BLE001
-                    log.exception("Unexpected error importing row %d", line_no)
-                    result.failed.append((line_no, f"unexpected error: {exc}"))
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        headers = {h.strip().lower() for h in (reader.fieldnames or []) if h}
+        missing = {"sku", "name"} - headers
+        if missing:
+            raise ValidationError(
+                f"The file needs at least a 'sku' and a 'name' column; "
+                f"missing {', '.join(sorted(missing))}.")
 
+        for raw in reader:
+            line_no = reader.line_num
+            row = {(k or "").strip().lower(): (v or "").strip()
+                   for k, v in raw.items() if not isinstance(v, list)}
+            if not any(row.values()):
+                continue                  # a blank line, e.g. at the end
+            try:
+                self._import_row(row, categories, units, update_existing, result)
+            except ValidationError as exc:
+                result.failed.append((line_no, str(exc)))
+            except Exception as exc:                       # noqa: BLE001
+                log.exception("Unexpected error importing row %d", line_no)
+                result.failed.append((line_no, f"unexpected error: {exc}"))
+
+        if result.imported or result.updated:
+            with transaction() as conn:
+                self._audit.record(actor.id, "product.import", "products", None,
+                                   {"file": path.name, "added": result.imported,
+                                    "updated": result.updated,
+                                    "skipped": len(result.failed)}, conn)
         log.info("Import of %s: %s", path.name, result.summary())
         return result
 
     def _import_row(self, row: dict, categories: dict, units: dict,
                     update_existing: bool, result: ImportResult) -> None:
+        """Insert or update one row.
+
+        On update, only columns that are in the file and filled in are
+        changed. A file of just `sku,name,sale_price` must not wipe every
+        product's barcode, category and cost.
+        """
         sku = self._clean_sku(row.get("sku", ""))
         name = self._clean_name(row.get("name", ""))
 
-        category_id = None
+        payload: dict = {}
         if row.get("category"):
-            category_id = categories.get(row["category"].lower())
+            category_id = categories.get(_path_key(row["category"]))
             if category_id is None:
                 raise ValidationError(f"unknown category {row['category']!r}")
-        unit_id = None
+            if category_id == _AMBIGUOUS:
+                raise ValidationError(
+                    f"more than one category is called {row['category']!r}; "
+                    f"write it as 'Parent{CATEGORY_SEPARATOR}{row['category']}'")
+            payload["category_id"] = category_id
         if row.get("unit"):
             unit_id = units.get(row["unit"].lower())
             if unit_id is None:
                 raise ValidationError(f"unknown unit {row['unit']!r}")
-
-        payload = {
-            "barcode": self._clean_barcode(row.get("barcode") or None),
-            "category_id": category_id,
-            "unit_id": unit_id,
-            "purchase_price": self._money(row.get("purchase_price") or 0, "purchase_price", 2),
-            "sale_price": self._money(row.get("sale_price") or 0, "sale_price", 2),
-            "tax_rate": self._money(row.get("tax_rate") or 0, "tax_rate", 2),
-            "reorder_level": self._money(row.get("reorder_level") or 0, "reorder_level", 3),
-        }
+            payload["unit_id"] = unit_id
+        if row.get("barcode"):
+            payload["barcode"] = self._clean_barcode(row["barcode"])
+        for key, places in (("purchase_price", 2), ("sale_price", 2),
+                            ("tax_rate", 2), ("reorder_level", 3)):
+            if row.get(key):
+                payload[key] = self._money(row[key], key, places)
 
         with transaction() as conn:
             existing = self._repo.get_by_sku(sku, conn)
             if existing and not update_existing:
                 raise ValidationError(f"SKU {sku!r} already exists")
-            if payload["barcode"] and self._repo.barcode_taken(
+            if payload.get("barcode") and self._repo.barcode_taken(
                     payload["barcode"], existing["id"] if existing else None, conn):
                 raise ValidationError(f"barcode {payload['barcode']} already in use")
 
@@ -420,10 +488,18 @@ class ProductService:
 
     @staticmethod
     def _money(value, label: str, places: int) -> Decimal:
+        text = str(value).strip() or "0"
+        if _THOUSANDS.match(text):
+            text = text.replace(",", "")         # 1,250.00 as Excel writes it
         try:
-            amount = Decimal(str(value).strip() or "0")
+            amount = Decimal(text)
         except (InvalidOperation, ValueError) as exc:
             raise ValidationError(f"{label} must be a number, got {value!r}.") from exc
+        if not amount.is_finite():
+            raise ValidationError(f"{label} must be a number, got {value!r}.")
         if amount < 0:
             raise ValidationError(f"{label} cannot be negative.")
+        limit = _LIMITS.get(label.replace(" ", "_"))
+        if limit is not None and amount > limit:
+            raise ValidationError(f"{label} cannot exceed {limit}.")
         return amount.quantize(Decimal(10) ** -places)

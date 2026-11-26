@@ -193,7 +193,7 @@ The list and the create/edit form are two pages of one screen; see
 
         self.f_cost = card.add_row(f"Cost ({symbol})", _money_box())
         self.f_price = card.add_row(f"Price ({symbol})", _money_box())
-        self.f_tax = card.add_row("Tax rate", _money_box(maximum=999.99))
+        self.f_tax = card.add_row("Tax rate", _money_box(maximum=100.0))
         self.f_tax.setSuffix(" %")
         self.f_reorder = card.add_row("Reorder at", _money_box(decimals=3))
 
