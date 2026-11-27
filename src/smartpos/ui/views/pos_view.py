@@ -841,8 +841,8 @@ class PosView(QWidget):
             return
         if self._warehouse_id() is None:
             QMessageBox.warning(self, "No outlet",
-                                "Choose the outlet you are selling from, in the "
-                                "status bar.")
+                                "Choose the outlet you are selling from, at the "
+                                "top of the window.")
             return
 
         # Disabled while in flight: a double press must not produce two invoices.

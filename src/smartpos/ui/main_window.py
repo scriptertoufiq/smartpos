@@ -14,6 +14,8 @@ window cannot do that: there is no second window to disagree about the state.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from dataclasses import dataclass
 from typing import Callable
 
@@ -26,6 +28,7 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListView,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -185,10 +188,54 @@ class MainWindow(QMainWindow):
 
         root.addWidget(self._build_sidebar())
 
+        # The content column: the outlet bar on top, the views beneath it.
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self._build_top_bar())
+
         self.stack = QStackedWidget()
         self.stack.setObjectName("contentStack")
-        root.addWidget(self.stack, 1)
+        column.addWidget(self.stack, 1)
+        root.addLayout(column, 1)
         return shell
+
+    def _build_top_bar(self) -> QWidget:
+        """The strip above every screen, carrying the outlet picker.
+
+        Which outlet this session trades from decides where sales leave and
+        purchases land, so it sits at the top where it is seen before a sale,
+        not at the bottom edge of the window.
+        """
+        bar = QWidget()
+        bar.setObjectName("topBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(24, 10, 24, 10)
+        layout.setSpacing(10)
+
+        label = QLabel("OUTLET")
+        label.setObjectName("topBarLabel")
+        layout.addWidget(label)
+
+        self.warehouse_picker = QComboBox()
+        self.warehouse_picker.setObjectName("warehousePicker")
+        self.warehouse_picker.setMinimumWidth(240)
+        self.warehouse_picker.setCursor(Qt.PointingHandCursor)
+        # A plain list view takes the stylesheet's row padding and highlight;
+        # the default popup ignores both. Tall enough for every outlet.
+        self.warehouse_picker.setView(QListView())
+        self.warehouse_picker.setMaxVisibleItems(20)
+        # The chevron is a file, so its path is filled in at run time.
+        chevron = (Path(__file__).resolve().parent / "resources" / "icons"
+                   / "chevron-down.svg").as_posix()
+        self.warehouse_picker.setStyleSheet(
+            f"QComboBox#warehousePicker::down-arrow {{ image: url({chevron}); "
+            "width: 14px; height: 14px; }")
+        layout.addWidget(self.warehouse_picker)
+        layout.addStretch(1)
+        self._load_warehouses()
+        self.warehouse_picker.currentIndexChanged.connect(self._warehouse_changed)
+        return bar
 
     def _build_window_menu(self) -> None:
         """Minimise, zoom and full screen, from the menu bar or the keyboard."""
@@ -313,17 +360,6 @@ class MainWindow(QMainWindow):
         settings = get_settings()
         bar.addWidget(QLabel(f"Connected · {settings.database.name}"))
 
-        # Which outlet this session is trading from. Sales leave it and
-        # purchases land in it, so it belongs on screen at all times rather
-        # than buried in a form.
-        bar.addPermanentWidget(QLabel("Outlet"))
-        self.warehouse_picker = QComboBox()
-        self.warehouse_picker.setObjectName("warehousePicker")
-        self.warehouse_picker.setMinimumWidth(180)
-        bar.addPermanentWidget(self.warehouse_picker)
-        self._load_warehouses()
-        self.warehouse_picker.currentIndexChanged.connect(self._warehouse_changed)
-
         right = QLabel(f"{__app_name__} {__version__}")
         right.setObjectName("hintLabel")
         bar.addPermanentWidget(right)
@@ -335,7 +371,7 @@ class MainWindow(QMainWindow):
         try:
             warehouses = WarehouseService().list_all(active_only=True)
         except Exception:
-            log.exception("Could not load outlets for the status bar")
+            log.exception("Could not load outlets for the outlet picker")
             warehouses = []
 
         for warehouse in warehouses:

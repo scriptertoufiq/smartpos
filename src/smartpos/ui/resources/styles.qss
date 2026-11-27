@@ -145,10 +145,61 @@ QStatusBar QLabel { color: #6b7280; font-size: 12px; }
     border-radius: 8px;
 }
 
-#warehousePicker {
-    padding: 2px 8px;
+#topBar {
+    background: #ffffff;
+    border-bottom: 1px solid #e5e7eb;
+}
+#topBarLabel {
+    color: #4b5563;
     font-size: 12px;
-    min-height: 22px;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+
+/* The outlet decides where stock leaves and lands: make it impossible to miss. */
+QComboBox#warehousePicker {
+    background: #eff6ff;
+    border: 1px solid #93c5fd;
+    border-radius: 6px;
+    padding: 6px 36px 6px 12px;
+    font-size: 15px;
+    font-weight: 700;
+    color: #1e3a8a;
+    min-height: 24px;
+    combobox-popup: 0;
+}
+QComboBox#warehousePicker:hover { border: 1px solid #2563eb; }
+QComboBox#warehousePicker:focus { border: 2px solid #2563eb; }
+QComboBox#warehousePicker:disabled {
+    background: #f3f4f6; color: #374151; border: 1px solid #d1d5db;
+}
+QComboBox#warehousePicker::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 30px;
+    border: none;
+    border-left: 1px solid #bfdbfe;
+}
+QComboBox#warehousePicker QAbstractItemView {
+    background: #ffffff;
+    border: 1px solid #93c5fd;
+    outline: none;
+    padding: 4px;
+    font-size: 14px;
+    color: #111827;
+}
+QComboBox#warehousePicker QAbstractItemView::item {
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: 4px;
+}
+QComboBox#warehousePicker QAbstractItemView::item:hover {
+    background: #dbeafe;
+    color: #1e3a8a;
+}
+QComboBox#warehousePicker QAbstractItemView::item:selected {
+    background: #2563eb;
+    color: #ffffff;
 }
 
 #panelHeading { font-size: 13px; font-weight: 600; color: #374151; }
@@ -300,3 +351,12 @@ QSplitter::handle { background: #e5e7eb; }
 }
 #cartStep:hover:enabled { background: #dbeafe; border-color: #2563eb; color: #1d4ed8; }
 #cartStep:pressed:enabled { background: #bfdbfe; }
+
+/* Product image preview in the product form. */
+#imagePreview {
+    background: #f9fafb;
+    border: 1px dashed #d1d5db;
+    border-radius: 6px;
+    color: #9ca3af;
+    font-size: 12px;
+}

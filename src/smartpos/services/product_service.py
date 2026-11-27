@@ -5,10 +5,12 @@ from __future__ import annotations
 import csv
 import io
 import re
+import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from smartpos.config import get_settings
 from smartpos.core.exceptions import ValidationError
 from smartpos.core.logging import get_logger
 from smartpos.db.category_repository import CategoryRepository, UnitRepository
@@ -25,6 +27,8 @@ MANAGE = "product.manage"
 VIEW = "product.view"
 
 MAX_SKU = 40
+IMAGE_MAX_BYTES = 10_000_000
+IMAGE_MAX_SIDE = 800
 MAX_NAME = 160
 
 CSV_COLUMNS = [
@@ -255,6 +259,89 @@ class ProductService:
             self._repo.delete(product_id, conn)
 
     # ------------------------------------------------------------- barcodes
+
+    # ----------------------------------------------------------------- images
+
+    def image_file(self, image_path: str | None) -> Path | None:
+        """The file behind a stored image path, if it is there."""
+        if not image_path:
+            return None
+        path = get_settings().media_dir / image_path
+        return path if path.is_file() else None
+
+    def attach_image(self, product_id: int, source: Path) -> str:
+        """Copy an image into the media folder and point the product at it.
+
+        The picture is checked by actually decoding it, shrunk to at most
+        IMAGE_MAX_SIDE pixels, and saved under a fresh name, so a replaced
+        image never lingers in a cache. Returns the stored relative path.
+        """
+        actor = self._require()
+        source = Path(source)
+        if not source.is_file():
+            raise ValidationError(f"No such file: {source}")
+        if source.stat().st_size > IMAGE_MAX_BYTES:
+            raise ValidationError(
+                f"{source.name} is larger than {IMAGE_MAX_BYTES // 1_000_000} MB.")
+
+        from PIL import Image, UnidentifiedImageError
+
+        try:
+            with Image.open(source) as probe:
+                probe.verify()
+            with Image.open(source) as img:
+                img.load()
+                picture = img.copy()
+        except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+            raise ValidationError(f"{source.name} is not an image SmartPOS can read.") from exc
+
+        picture.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
+        keeps_alpha = picture.mode in ("RGBA", "LA", "P")
+        relative = f"products/{product_id}-{uuid.uuid4().hex[:8]}." + (
+            "png" if keeps_alpha else "jpg")
+        target = get_settings().media_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if keeps_alpha:
+            picture.convert("RGBA").save(target, "PNG", optimize=True)
+        else:
+            picture.convert("RGB").save(target, "JPEG", quality=88, optimize=True)
+
+        try:
+            with transaction() as conn:
+                existing = self._repo.get(product_id, conn)
+                if existing is None:
+                    raise ValidationError("That product no longer exists.")
+                self._repo.update(product_id, {"image_path": relative}, conn)
+                self._audit.record(actor.id, "product.image", "products",
+                                   product_id, {"image": relative}, conn)
+        except Exception:
+            target.unlink(missing_ok=True)     # the row never pointed at it
+            raise
+        self._discard_image(existing.get("image_path"))
+        return relative
+
+    def remove_image(self, product_id: int) -> None:
+        actor = self._require()
+        with transaction() as conn:
+            existing = self._repo.get(product_id, conn)
+            if existing is None:
+                raise ValidationError("That product no longer exists.")
+            if not existing.get("image_path"):
+                return
+            self._repo.update(product_id, {"image_path": None}, conn)
+            self._audit.record(actor.id, "product.image_removed", "products",
+                               product_id, conn=conn)
+        self._discard_image(existing["image_path"])
+
+    @staticmethod
+    def _discard_image(image_path: str | None) -> None:
+        """Delete a stored image file, but only one inside the media folder."""
+        if not image_path:
+            return
+        root = get_settings().media_dir.resolve()
+        path = (root / image_path).resolve()
+        if root in path.parents:
+            path.unlink(missing_ok=True)
 
     def generate_barcode(self, product_id: int) -> str:
         """Assign a barcode to a product that does not have one."""

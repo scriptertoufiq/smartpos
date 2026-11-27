@@ -50,6 +50,9 @@ class Settings:
     default_tax_rate: float
     mysqldump_path: str
     mysql_client_path: str
+    # Product images. Paths stored in the database are relative to this, so
+    # the folder can move between machines with a backup.
+    media_dir: Path = BASE_DIR / "media"
 
     @property
     def is_development(self) -> bool:
@@ -132,6 +135,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         default_tax_rate=_get_float("DEFAULT_TAX_RATE", 0.0),
         mysqldump_path=_get("MYSQLDUMP_PATH", "mysqldump"),
         mysql_client_path=_get("MYSQL_CLIENT_PATH", "mysql"),
+        media_dir=_resolve_dir(_get("MEDIA_DIR", "./media")),
     )
 
 

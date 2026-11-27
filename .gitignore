@@ -15,6 +15,7 @@ dist/
 
 # Application output
 backups/
+media/
 logs/
 *.log
 

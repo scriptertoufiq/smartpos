@@ -438,6 +438,32 @@ def test_a_non_utf8_file_gets_a_clear_message(svc, tmp_path):
         svc.import_csv(path)
 
 
+def test_an_image_is_stored_shrunk_and_replaced_cleanly(svc, tmp_path):
+    from PIL import Image
+
+    pid = svc.create(f"{SKU}I1", "Pictured")
+    big = tmp_path / "big.png"
+    Image.new("RGB", (2000, 1000), "orange").save(big)
+    first = svc.attach_image(pid, big)
+    stored = svc.image_file(first)
+    assert stored is not None and max(Image.open(stored).size) == 800
+
+    second = svc.attach_image(pid, big)
+    assert second != first
+    assert svc.image_file(first) is None, "the replaced file must be deleted"
+    svc.remove_image(pid)
+    assert svc.get(pid).image_path is None and svc.image_file(second) is None
+
+
+def test_a_file_that_is_not_an_image_is_refused(svc, tmp_path):
+    pid = svc.create(f"{SKU}I2", "Not pictured")
+    fake = tmp_path / "fake.png"
+    fake.write_text("not really a picture")
+    with pytest.raises(ValidationError, match="not an image"):
+        svc.attach_image(pid, fake)
+    assert svc.get(pid).image_path is None
+
+
 # Pure parsing; runs without a database.
 
 def test_category_lookup_handles_paths_and_ambiguity():

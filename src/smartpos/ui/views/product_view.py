@@ -9,7 +9,8 @@ from __future__ import annotations
 from decimal import Decimal
 from pathlib import Path
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QSize, Qt
+from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -45,6 +46,9 @@ log = get_logger(__name__)
 COLUMNS = ["SKU", "Name", "Category", "Unit", "Cost", "Price", "Tax %",
            "Reorder", "Barcode", "Status"]
 MONEY_COLUMNS = {4, 5, 6, 7}
+THUMB = 36            # list thumbnail, logical pixels
+PREVIEW = 140         # form preview
+IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
 
 
 def _money_box(decimals: int = 2, maximum: float = 99_999_999.0) -> QDoubleSpinBox:
@@ -68,6 +72,7 @@ The list and the create/edit form are two pages of one screen; see
         self._auth = auth
         self._service = ProductService(auth)
         self._categories = CategoryService(auth)
+        self._thumbs: dict[str, QIcon] = {}      # image path -> list icon
         self._products: list[Product] = []
 
         self._editing: Product | None = None
@@ -123,6 +128,9 @@ The list and the create/edit form are two pages of one screen; see
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        # Room for a thumbnail beside each name.
+        self.table.setIconSize(QSize(THUMB, THUMB))
+        self.table.verticalHeader().setDefaultSectionSize(THUMB + 10)
         layout.addWidget(self.table, 1)
 
         actions = QHBoxLayout()
@@ -196,6 +204,7 @@ The list and the create/edit form are two pages of one screen; see
         self.f_tax = card.add_row("Tax rate", _money_box(maximum=100.0))
         self.f_tax.setSuffix(" %")
         self.f_reorder = card.add_row("Reorder at", _money_box(decimals=3))
+        card.add_row("Image", self._build_image_picker())
 
         card.set_hint("Cost is what you pay; price is what the customer pays. "
                       "A sale records the cost of the day it happened.")
@@ -204,6 +213,87 @@ The list and the create/edit form are two pages of one screen; see
         for field in (self.f_sku, self.f_name, self.f_barcode):
             field.returnPressed.connect(self._save)
         return FormPage(card)
+
+    def _build_image_picker(self) -> QWidget:
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(12)
+
+        self.f_image = QLabel("No image")
+        self.f_image.setObjectName("imagePreview")
+        self.f_image.setFixedSize(PREVIEW, PREVIEW)
+        self.f_image.setAlignment(Qt.AlignCenter)
+        row.addWidget(self.f_image)
+
+        buttons = QVBoxLayout()
+        buttons.setSpacing(6)
+        choose = QPushButton("Choose image…")
+        choose.clicked.connect(self._choose_image)
+        self.f_image_remove = QPushButton("Remove image")
+        self.f_image_remove.clicked.connect(self._clear_image)
+        buttons.addWidget(choose)
+        buttons.addWidget(self.f_image_remove)
+        buttons.addStretch(1)
+        row.addLayout(buttons)
+        row.addStretch(1)
+
+        # What the form will do to the image on save.
+        self._image_choice: Path | None = None
+        self._image_removed = False
+        return box
+
+    def _show_preview(self, file: Path | None) -> None:
+        pixmap = QPixmap(str(file)) if file else QPixmap()
+        if pixmap.isNull():
+            self.f_image.setPixmap(QPixmap())
+            self.f_image.setText("No image")
+            self.f_image_remove.setEnabled(False)
+            return
+        self.f_image.setPixmap(pixmap.scaled(
+            PREVIEW, PREVIEW, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.f_image_remove.setEnabled(True)
+
+    def _choose_image(self) -> None:
+        source, _ = QFileDialog.getOpenFileName(
+            self, "Choose product image", str(Path.home()), IMAGE_FILTER)
+        if not source:
+            return
+        if QPixmap(source).isNull():
+            QMessageBox.warning(self, "Cannot use that file",
+                                "That file is not an image SmartPOS can read.")
+            return
+        self._image_choice = Path(source)
+        self._image_removed = False
+        self._show_preview(self._image_choice)
+
+    def _clear_image(self) -> None:
+        self._image_choice = None
+        self._image_removed = True
+        self._show_preview(None)
+
+    def _thumbnail(self, image_path: str | None) -> QIcon:
+        """A cached icon for the list, so typing in search does not reread files."""
+        if not image_path:
+            return self._blank_thumbnail()
+        icon = self._thumbs.get(image_path)
+        if icon is None:
+            file = self._service.image_file(image_path)
+            pixmap = QPixmap(str(file)) if file else QPixmap()
+            icon = (QIcon(pixmap.scaled(THUMB * 2, THUMB * 2, Qt.KeepAspectRatio,
+                                        Qt.SmoothTransformation))
+                    if not pixmap.isNull() else self._blank_thumbnail())
+            self._thumbs[image_path] = icon
+        return icon
+
+    def _blank_thumbnail(self) -> QIcon:
+        """An empty square, so names line up whether or not there is an image."""
+        icon = self._thumbs.get("")
+        if icon is None:
+            blank = QPixmap(THUMB * 2, THUMB * 2)
+            blank.fill(Qt.transparent)
+            icon = self._thumbs[""] = QIcon(blank)
+        return icon
 
     # ------------------------------------------------------------- helpers
 
@@ -289,6 +379,8 @@ The list and the create/edit form are two pages of one screen; see
                     item.setTextAlignment(Qt.AlignCenter)
                 if not p.is_active:
                     item.setForeground(Qt.gray)
+                if col == 1:
+                    item.setIcon(self._thumbnail(p.image_path))
                 self.table.setItem(row, col, item)
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -307,6 +399,10 @@ The list and the create/edit form are two pages of one screen; see
     def _open_form(self, product: Product | None) -> None:
         self._editing = product
         categories, units = self._editor_lists()
+        self._image_choice = None
+        self._image_removed = False
+        self._show_preview(self._service.image_file(product.image_path)
+                           if product is not None else None)
 
         self.f_category.clear()
         self.f_category.addItem("\u2014 none \u2014", None)
@@ -379,18 +475,30 @@ The list and the create/edit form are two pages of one screen; see
         self.card.set_busy(True)
         try:
             if self._editing is None:
-                self._service.create(
+                product_id = self._service.create(
                     v["sku"], v["name"], barcode=v["barcode"] or None,
                     category_id=v["category_id"], unit_id=v["unit_id"],
                     purchase_price=v["purchase_price"], sale_price=v["sale_price"],
                     tax_rate=v["tax_rate"], reorder_level=v["reorder_level"],
                     auto_barcode=not v["barcode"])
             else:
-                self._service.update(self._editing.id, **v)
+                product_id = self._editing.id
+                self._service.update(product_id, **v)
         except Exception as exc:
             # Stay on the form: a rejected SKU should be fixable in place.
             self._report(exc)
+            self.card.set_busy(False)
             return
+
+        # The product itself is saved by now; an image problem is reported
+        # but does not throw the rest of the form away.
+        try:
+            if self._image_choice is not None:
+                self._service.attach_image(product_id, self._image_choice)
+            elif self._image_removed:
+                self._service.remove_image(product_id)
+        except Exception as exc:
+            self._report(exc)
         finally:
             self.card.set_busy(False)
 
