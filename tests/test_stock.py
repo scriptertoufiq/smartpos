@@ -145,7 +145,7 @@ def test_stock_cannot_go_below_zero(ctx):
     stock, p, w = ctx["stock"], ctx["product"], ctx["main"]
     with connection.transaction() as conn:
         stock.put(p, w, "5", MovementType.PURCHASE, conn)
-    with pytest.raises(InsufficientStock, match="Only 5"):
+    with pytest.raises(InsufficientStock, match="only 5 in stock"):
         with connection.transaction() as conn:
             stock.take(p, w, "6", MovementType.SALE, conn)
     assert stock.quantity_on_hand(p, w) == Decimal("5.000")

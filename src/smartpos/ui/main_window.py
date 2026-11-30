@@ -14,12 +14,13 @@ window cannot do that: there is no second window to disagree about the state.
 
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
-from dataclasses import dataclass
 from typing import Callable
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QApplication,
@@ -41,6 +42,7 @@ from PyQt5.QtWidgets import (
 from smartpos import __app_name__, __version__
 from smartpos.core.logging import get_logger
 from smartpos.services.auth_service import AuthService
+from smartpos.services.settings_service import SettingsService
 from smartpos.services.warehouse_service import WarehouseService
 from smartpos.ui.login_page import LoginPage
 from smartpos.ui.views.category_view import CategoryView
@@ -59,6 +61,12 @@ from smartpos.ui.views.user_view import UserView
 from smartpos.ui.views.warehouse_view import WarehouseView
 
 log = get_logger(__name__)
+
+
+# How often the idle lock checks, and which events count as someone using it.
+IDLE_CHECK_MS = 15_000
+_ACTIVITY_EVENTS = frozenset({QEvent.KeyPress, QEvent.MouseButtonPress,
+                              QEvent.MouseMove, QEvent.Wheel})
 
 
 @dataclass(frozen=True)
@@ -178,6 +186,21 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
         self._build_window_menu()
         self._show_login()
+
+        # An admin disabling this account ends the session wherever it is.
+        auth.on_session_ended(self._session_ended)
+
+        # Idle lock: any key or mouse input anywhere in the application counts
+        # as activity. A timer checks the gap against the Settings value.
+        self._last_activity = time.monotonic()
+        self._locked_user_id: int | None = None
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(IDLE_CHECK_MS)
+        self._idle_timer.timeout.connect(self._check_idle)
+        self._idle_timer.start()
 
     def _build_shell(self) -> QWidget:
         """Sidebar plus the stack of views."""
@@ -378,18 +401,36 @@ class MainWindow(QMainWindow):
             self.warehouse_picker.addItem(warehouse.name, warehouse.id)
 
         user = self.auth.current_user()
-        if user is not None and user.warehouse_id is not None:
-            index = self.warehouse_picker.findData(user.warehouse_id)
-            if index >= 0:
-                self.warehouse_picker.setCurrentIndex(index)
+        choosable = self.auth.can_choose_outlet()
+        index = (self.warehouse_picker.findData(user.warehouse_id)
+                 if user is not None and user.warehouse_id is not None else -1)
+        if index >= 0:
+            self.warehouse_picker.setCurrentIndex(index)
+        elif user is not None and not choosable:
+            # A cashier with no (open) outlet must not quietly land on the
+            # first one in the list and sell its stock.
+            self.warehouse_picker.clear()
+            self.warehouse_picker.addItem("No outlet assigned", None)
         self.warehouse_picker.blockSignals(False)
 
         self.active_warehouse_id = self.warehouse_picker.currentData()
-        self.warehouse_picker.setEnabled(self.warehouse_picker.count() > 1)
+        # Cashiers trade from their own outlet only; the service enforces it
+        # too, this just stops the picker offering what would be refused.
+        self.warehouse_picker.setEnabled(choosable and self.warehouse_picker.count() > 1)
+        self.warehouse_picker.setToolTip(
+            "" if choosable else "Cashiers sell from the outlet they are posted to.")
 
     def _warehouse_changed(self) -> None:
         self.active_warehouse_id = self.warehouse_picker.currentData()
         log.info("Active outlet is now %s", self.warehouse_picker.currentText())
+        # Screens with their own outlet filter follow the top bar, so "the
+        # outlet" means the same thing on every screen.
+        for view in self._views.values():
+            if hasattr(view, "follow_outlet"):
+                try:
+                    view.follow_outlet(self.active_warehouse_id)
+                except Exception:
+                    log.exception("A view failed to follow the outlet change")
         current = self.stack.currentWidget()
         if hasattr(current, "refresh"):
             try:
@@ -422,6 +463,14 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(self._views[name])
 
         view = self._views[name]
+        if hasattr(view, "follow_outlet") and getattr(view, "_followed", False) is False:
+            # First visit: start on the outlet the top bar is set to.
+            view._followed = True
+            try:
+                view.follow_outlet(getattr(self, "active_warehouse_id", None),
+                                   refresh=False)
+            except Exception:
+                log.exception("Could not set %s to the active outlet", name)
         self.stack.setCurrentWidget(view)
         if hasattr(view, "refresh"):
             try:
@@ -450,6 +499,21 @@ class MainWindow(QMainWindow):
 
     def _on_signed_in(self, user) -> None:
         """Swap to the application shell for the user who just signed in."""
+        self._last_activity = time.monotonic()
+        if self._locked_user_id is not None:
+            same = user.id == self._locked_user_id
+            self._locked_user_id = None
+            if same:
+                # Unlocking: put the person back exactly where they were --
+                # a half-rung cart is still in the till.
+                self.statusBar().setVisible(True)
+                self._sign_out_action.setEnabled(True)
+                self.pages.setCurrentIndex(1)
+                log.info("Unlocked by %s", user.username)
+                return
+            # Someone else took the terminal: the locked session's screens
+            # (and whatever was in them) belong to the previous person.
+            self._clear_navigation()
         self.setWindowTitle(f"{__app_name__} \u2014 {user.full_name}")
         self._who.setText(f"{user.username}\n{user.role.value.capitalize()}")
         self._load_warehouses()
@@ -459,6 +523,61 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(1)
         log.info("Signed in as %s", user.username)
 
+    # ------------------------------------------------------- lock and expiry
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() in _ACTIVITY_EVENTS:
+            self._last_activity = time.monotonic()
+        return super().eventFilter(obj, event)
+
+    def _idle_minutes(self) -> int:
+        try:
+            return int(SettingsService().get("idle_lock_minutes", "0") or 0)
+        except (ValueError, Exception):
+            return 0
+
+    def _check_idle(self) -> None:
+        if not self.auth.is_signed_in() or self.pages.currentIndex() != 1:
+            return
+        minutes = self._idle_minutes()
+        if minutes <= 0:
+            return
+        if time.monotonic() - self._last_activity >= minutes * 60:
+            self.lock(f"Locked after {minutes} minute(s) without use. "
+                      "Sign in to carry on.")
+
+    def lock(self, message: str = "Locked. Sign in to carry on.") -> None:
+        """Cover the screens with the sign-in page, keeping them as they are.
+
+        The same person signing back in returns to exactly where they were;
+        anyone else gets a fresh session.
+        """
+        user = self.auth.current_user()
+        if user is None:
+            return
+        self._locked_user_id = user.id
+        self.auth.logout()
+        self.setWindowTitle(f"{__app_name__} \u2014 Locked")
+        self.statusBar().setVisible(False)
+        self._sign_out_action.setEnabled(False)
+        self.login_page.reset()
+        self.pages.setCurrentWidget(self.login_page)
+        self.login_page.show_notice(message, user.username)
+        log.info("Screen locked for %s", user.username)
+
+    def _session_ended(self, message: str) -> None:
+        """The account was disabled mid-session: back to sign-in, nothing kept.
+
+        Deferred one turn of the event loop -- this is called from inside a
+        view's own handler, which must finish before its screen is torn down.
+        """
+        def end() -> None:
+            self._locked_user_id = None
+            self._clear_navigation()
+            self._show_login()
+            self.login_page.show_notice(message)
+        QTimer.singleShot(0, end)
+
     def _sign_out(self) -> None:
         if QMessageBox.question(
             self, "Sign out", "Sign out of SmartPOS?",
@@ -466,6 +585,7 @@ class MainWindow(QMainWindow):
         ) != QMessageBox.Yes:
             return
         self.auth.logout()
+        self._locked_user_id = None
         self._clear_navigation()
         self._show_login()
         log.info("Signed out; back to the sign-in page")

@@ -90,7 +90,7 @@ graph LR
         U12[View dashboard]
         U13[Run reports]
         U14[Manage users]
-        U15[Backup / restore]
+        U15[Backup / restore — scripts/backup.py]
         U16[Edit shop settings]
     end
 
@@ -564,7 +564,7 @@ graph LR
     MW --> PPL[Customers<br/>Suppliers]
     MW --> ST[Stock]
     MW --> RP[Reports]
-    MW --> AD[Users · Warehouses<br/>Settings · Backup]
+    MW --> AD[Users · Warehouses<br/>Settings]
 
     style POS fill:#dbeafe,stroke:#2563eb,stroke-width:2px
     style AD fill:#fee2e2,stroke:#dc2626
@@ -572,6 +572,10 @@ graph LR
 
 Red = admin only. The POS counter is the default view for a cashier; the
 dashboard is the default for manager and admin.
+
+Backup and restore are deliberately not a screen. A restore replaces every row
+in the database, so it runs from `scripts/backup.py`, where reaching for it is a
+decision rather than a misclick (see `ui/views/settings_view.py`).
 
 ### 10.2 Screen inventory
 

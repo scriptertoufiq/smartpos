@@ -83,7 +83,7 @@ The list and the create/edit form are two pages of one screen; see
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.show_disabled = QCheckBox("Show disabled")
-        self.show_disabled.setChecked(True)
+        self.show_disabled.setChecked(False)
         bar.addWidget(self.show_disabled)
         bar.addStretch(1)
         self.add_button = QPushButton("New category")

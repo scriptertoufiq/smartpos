@@ -65,6 +65,18 @@ class _PartyRepository(BaseRepository):
             params.append(exclude_id)
         return self.fetch_one(sql + " LIMIT 1", tuple(params), conn) is not None
 
+    def phone_taken(self, phone: str, exclude_id: int | None = None,
+                    conn: Any = None) -> Row | None:
+        """The party already using `phone`, if any (digits compared only)."""
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        sql = (f"SELECT id, name FROM {self.table} WHERE "
+               "REGEXP_REPLACE(phone, '[^0-9]', '') = %s")
+        params: list[Any] = [digits]
+        if exclude_id is not None:
+            sql += " AND id <> %s"
+            params.append(exclude_id)
+        return self.fetch_one(sql + " LIMIT 1", tuple(params), conn)
+
     def set_active(self, party_id: int, active: bool, conn: Any = None) -> bool:
         return self.update(party_id, {"is_active": 1 if active else 0}, conn)
 

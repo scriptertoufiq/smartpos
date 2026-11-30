@@ -94,7 +94,7 @@ class UserView(QWidget):
         bar.addWidget(self.role_filter)
 
         self.show_disabled = QCheckBox("Show disabled")
-        self.show_disabled.setChecked(True)
+        self.show_disabled.setChecked(False)
         bar.addWidget(self.show_disabled)
 
         self.add_button = QPushButton("New user")

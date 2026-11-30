@@ -18,6 +18,16 @@ ZERO = Decimal("0.000")
 class StockRepository(BaseRepository):
     table = "stock"
 
+    def describe(self, product_id: int, warehouse_id: int, conn: Any = None) -> tuple[str, str]:
+        """Product and outlet names, for messages a person has to act on."""
+        row = self.fetch_one(
+            "SELECT (SELECT name FROM products WHERE id = %s) AS product, "
+            "(SELECT name FROM warehouses WHERE id = %s) AS warehouse",
+            (product_id, warehouse_id), conn)
+        row = row or {}
+        return (row.get("product") or f"product #{product_id}",
+                row.get("warehouse") or f"outlet #{warehouse_id}")
+
     # ------------------------------------------------------------- the lock
 
     def lock_level(self, product_id: int, warehouse_id: int, conn: Any) -> Decimal:

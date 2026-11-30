@@ -32,7 +32,7 @@ FIELDS: dict[str, tuple[str, str]] = {
     "currency_symbol": ("Currency symbol", "BDT"),
     "default_tax_rate": ("Default tax rate (%)", "0.00"),
     "invoice_footer": ("Invoice footer", "Thank you for shopping with us."),
-    "idle_lock_minutes": ("Lock the screen after (minutes)", "15"),
+    "idle_lock_minutes": ("Lock the screen after (minutes, 0 = never)", "15"),
 }
 
 _cache: dict[str, str] | None = None
@@ -134,8 +134,16 @@ class SettingsService:
         if key == "idle_lock_minutes":
             if value and (not value.isdigit() or int(value) < 0):
                 raise ValidationError("The idle lock must be a whole number of minutes.")
-        if key == "shop_logo" and value and not Path(value).is_file():
-            raise ValidationError(f"No file at {value}.")
+        if key == "shop_logo" and value:
+            if not Path(value).is_file():
+                raise ValidationError(f"No file at {value}.")
+            try:
+                from PIL import Image
+                with Image.open(value) as image:
+                    image.verify()
+            except Exception as exc:
+                raise ValidationError(
+                    f"{Path(value).name} is not an image the invoices can print.") from exc
         return value
 
     def _require(self):

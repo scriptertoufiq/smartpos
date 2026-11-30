@@ -22,6 +22,8 @@ from smartpos.services.auth_service import AuthService
 from smartpos.services.product_service import ProductService
 from smartpos.services.stock_service import StockService
 from smartpos.services.warehouse_service import WarehouseService
+from smartpos.ui.widgets.outlet_filter import load_outlets, select_outlet
+from smartpos.utils.formatting import quantity as fmt_quantity
 from smartpos.ui.widgets.form_page import FormCard, FormPage
 
 log = get_logger(__name__)
@@ -207,15 +209,13 @@ class StockView(QWidget):
     # ------------------------------------------------------------- helpers
 
     def _load_outlets(self) -> None:
-        self.outlet.blockSignals(True)
-        self.outlet.clear()
-        self.outlet.addItem("All outlets", None)
-        try:
-            for w in self._warehouses.list_all(active_only=True):
-                self.outlet.addItem(w.name, w.id)
-        except Exception:
-            log.exception("Could not load outlets")
-        self.outlet.blockSignals(False)
+        load_outlets(self.outlet)
+
+    def follow_outlet(self, warehouse_id: int | None, refresh: bool = True) -> None:
+        """Show the outlet chosen in the top bar (see MainWindow)."""
+        load_outlets(self.outlet)
+        if select_outlet(self.outlet, warehouse_id) and refresh:
+            self.refresh()
 
     def _selected(self) -> dict | None:
         model = self.table.selectionModel()
@@ -261,8 +261,8 @@ class StockView(QWidget):
             elif reorder > 0 and quantity <= reorder:
                 state = "Low"
             cells = [level["sku"], level["product_name"], level["warehouse_name"],
-                     f"{quantity:,.3f}", level.get("unit_name") or "—",
-                     f"{reorder:,.3f}" if reorder else "—", state]
+                     fmt_quantity(quantity), level.get("unit_name") or "—",
+                     fmt_quantity(reorder) if reorder else "—", state]
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(str(text))
                 if col in (3, 5):
@@ -310,8 +310,8 @@ class StockView(QWidget):
             cells = [when.strftime("%d %b %Y, %H:%M") if when else "—",
                      m["warehouse_name"],
                      str(m["movement_type"]).replace("_", " "),
-                     f"{change:+,.3f}",
-                     f"{Decimal(str(m['balance_after'])):,.3f}",
+                     ("+" if change > 0 else "") + fmt_quantity(change),
+                     fmt_quantity(m["balance_after"]),
                      document, m.get("username") or "—"]
             for c, text in enumerate(cells):
                 item = QTableWidgetItem(text)
@@ -335,7 +335,7 @@ class StockView(QWidget):
         self.heading.setText(f"Stock \u203a Adjust {level['product_name']}")
         self.a_product.setText(level["product_name"])
         self.a_outlet.setText(level["warehouse_name"])
-        self.a_current.setText(f"{current:,.3f}")
+        self.a_current.setText(fmt_quantity(current))
         self.a_counted.setValue(float(current))
         self.a_reason.clear()
 

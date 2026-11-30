@@ -512,3 +512,21 @@ def test_a_cashier_cannot_edit_products(svc):
     assert restricted.search("") is not None            # may look
     with pytest.raises(PermissionDenied):               # may not touch
         restricted.create(f"{SKU}Z1", "Nope")
+
+
+def test_a_cashier_cannot_export_purchase_prices(svc, tmp_path):
+    """The export carries cost; the counter is shown the price only (UI #6)."""
+    admin = AuthService()
+    admin.login("admin", "admin123")
+    admin.create_user("zz_prod_cashier", "Counter", "password1", Role.CASHIER)
+    cashier = AuthService()
+    cashier.login("zz_prod_cashier", "password1")
+    try:
+        with pytest.raises(PermissionDenied):
+            ProductService(cashier).export_csv(tmp_path / "out.csv")
+        assert not (tmp_path / "out.csv").exists()
+    finally:
+        with connection.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM users WHERE username = 'zz_prod_cashier'")
+            cur.close()

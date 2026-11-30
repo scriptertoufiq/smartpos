@@ -19,6 +19,7 @@ from smartpos.reports import exporters
 from smartpos.services.auth_service import AuthService
 from smartpos.services.report_service import Report, ReportService
 from smartpos.services.warehouse_service import WarehouseService
+from smartpos.ui.widgets.outlet_filter import load_outlets, select_outlet
 
 log = get_logger(__name__)
 
@@ -127,15 +128,13 @@ class ReportView(QWidget):
     # ------------------------------------------------------------- helpers
 
     def _load_outlets(self) -> None:
-        self.outlet.blockSignals(True)
-        self.outlet.clear()
-        self.outlet.addItem("All outlets", None)
-        try:
-            for w in self._warehouses.list_all(active_only=True):
-                self.outlet.addItem(w.name, w.id)
-        except Exception:
-            log.exception("Could not load outlets")
-        self.outlet.blockSignals(False)
+        load_outlets(self.outlet)
+
+    def follow_outlet(self, warehouse_id: int | None, refresh: bool = True) -> None:
+        """Show the outlet chosen in the top bar (see MainWindow)."""
+        load_outlets(self.outlet)
+        if select_outlet(self.outlet, warehouse_id) and refresh:
+            self._rerun()
 
     def _picker_changed(self) -> None:
         dated = self.picker.currentData() not in UNDATED
@@ -178,6 +177,22 @@ class ReportView(QWidget):
 
     # -------------------------------------------------------------- actions
 
+    def _clear_results(self) -> None:
+        self._report = None
+        self.table.setSortingEnabled(False)
+        self.table.clear()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+        self.title.setText("Choose a report and press Run.")
+        self.summary.setText("")
+        self.pdf_button.setEnabled(False)
+        self.excel_button.setEnabled(False)
+
+    def _rerun(self) -> None:
+        """Follow an outlet change only if a report is already showing."""
+        if self._report is not None:
+            self.run()
+
     def refresh(self) -> None:
         """Re-run whatever is on screen, or nothing on first open."""
         self._load_outlets()
@@ -191,6 +206,9 @@ class ReportView(QWidget):
                 key, self.date_from.date().toPyDate(),
                 self.date_to.date().toPyDate(), self.outlet.currentData())
         except Exception as exc:
+            # Never leave the last report's rows under a heading that now
+            # describes a different, failed request.
+            self._clear_results()
             self._report_error(exc)
             return
 

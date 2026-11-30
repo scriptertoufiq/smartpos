@@ -87,7 +87,7 @@ class WarehouseView(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.show_closed = QCheckBox("Show closed")
-        self.show_closed.setChecked(True)
+        self.show_closed.setChecked(False)
         bar.addWidget(self.show_closed)
         bar.addStretch(1)
         self.add_button = QPushButton("New outlet")
@@ -339,6 +339,15 @@ class WarehouseView(QWidget):
         try:
             if warehouse.is_active:
                 usage = self._service.usage(warehouse.id)
+                if usage["products_in_stock"]:
+                    # Refused anyway; say so before asking about anything else.
+                    count = usage["products_in_stock"]
+                    QMessageBox.warning(
+                        self, "Outlet still holds stock",
+                        f"{warehouse.name} still holds stock of {count} "
+                        f"product{'s' if count != 1 else ''}. Transfer it to "
+                        "another outlet first (Stock \u203a Transfer).")
+                    return
                 if usage["users_posted"]:
                     ok = QMessageBox.question(
                         self, "Close outlet",

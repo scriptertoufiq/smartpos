@@ -145,6 +145,14 @@ class LoginPage(QWidget):
         self.sign_in.setText("Sign in")
         self.username.setFocus()
 
+    def show_notice(self, message: str, username: str = "") -> None:
+        """Explain why the sign-in page is showing (locked, or signed out)."""
+        if username:
+            self.username.setText(username)
+        self.error.setText(message)
+        self.error.setVisible(True)
+        (self.password if username else self.username).setFocus()
+
     def _show_error(self, message: str) -> None:
         self.error.setText(message)
         self.error.setVisible(True)

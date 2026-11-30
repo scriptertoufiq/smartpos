@@ -21,6 +21,8 @@ from smartpos.services.product_service import ProductService
 from smartpos.services.purchase_service import PurchaseDraft, PurchaseLine, PurchaseService
 from smartpos.services.supplier_service import SupplierService
 from smartpos.services.warehouse_service import WarehouseService
+from smartpos.ui.widgets.outlet_filter import build_outlet_filter, load_outlets, select_outlet
+from smartpos.utils.formatting import quantity as fmt_quantity
 from smartpos.ui.widgets.form_page import PAGE_FORM, PAGE_LIST
 
 log = get_logger(__name__)
@@ -189,7 +191,7 @@ class PurchaseEntryPage(QWidget):
         for row, line in enumerate(self._lines):
             product = self._products.get(line.product_id)
             cells = [product.name if product else f"#{line.product_id}",
-                     f"{line.quantity:,.3f}", f"{line.unit_cost:,.2f}",
+                     fmt_quantity(line.quantity), f"{line.unit_cost:,.2f}",
                      f"{line.line_total:,.2f}"]
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(text)
@@ -273,6 +275,9 @@ class PurchaseView(QWidget):
         self.supplier_filter.setMinimumHeight(34)
         self.supplier_filter.setMinimumWidth(190)
         bar.addWidget(self.supplier_filter)
+        self.outlet = build_outlet_filter()
+        self.outlet.setMinimumHeight(34)
+        bar.addWidget(self.outlet)
         self.status_filter = QComboBox()
         self.status_filter.addItem("Any status", None)
         for s in ("due", "partial", "paid"):
@@ -328,6 +333,7 @@ class PurchaseView(QWidget):
         layout.addLayout(actions)
 
         self.supplier_filter.currentIndexChanged.connect(self.refresh)
+        self.outlet.currentIndexChanged.connect(self.refresh)
         self.status_filter.currentIndexChanged.connect(self.refresh)
         self.add_button.clicked.connect(self._create)
         self.pay_button.clicked.connect(self._pay)
@@ -397,11 +403,18 @@ class PurchaseView(QWidget):
 
     # -------------------------------------------------------------- actions
 
+    def follow_outlet(self, warehouse_id: int | None, refresh: bool = True) -> None:
+        """Show the outlet chosen in the top bar (see MainWindow)."""
+        load_outlets(self.outlet)
+        if select_outlet(self.outlet, warehouse_id) and refresh:
+            self.refresh()
+
     def refresh(self) -> None:
         """Reload this screen's data from its service."""
         try:
             self._rows = self._service.list(
                 supplier_id=self.supplier_filter.currentData(),
+                warehouse_id=self.outlet.currentData(),
                 payment_status=self.status_filter.currentData())
         except Exception as exc:
             self._report(exc)
@@ -461,7 +474,7 @@ class PurchaseView(QWidget):
         self.items.setRowCount(len(rows))
         for r, item_row in enumerate(rows):
             cells = [item_row["sku"], item_row["product_name"],
-                     f"{Decimal(str(item_row['quantity'])):,.3f}",
+                     fmt_quantity(item_row["quantity"]),
                      f"{Decimal(str(item_row['unit_cost'])):,.2f}",
                      f"{Decimal(str(item_row['discount'])):,.2f}",
                      f"{Decimal(str(item_row['tax_amount'])):,.2f}",

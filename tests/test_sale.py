@@ -291,7 +291,8 @@ def test_selling_more_than_is_held_writes_nothing(ctx):
     before_stock = stock.quantity_on_hand(ctx["rice"], ctx["warehouse"])
     before_sales = len(sales.list())
 
-    draft = _draft(ctx)
+    # On credit, so the stock check -- not the walk-in credit rule -- is what fails.
+    draft = _draft(ctx, customer_id=ctx["debtor"])
     draft.lines = [SaleLine(ctx["rice"], Decimal("500"), Decimal("420.00"))]
     with pytest.raises(InsufficientStock):
         sales.create(draft)
@@ -307,7 +308,7 @@ def test_a_failure_on_the_second_line_undoes_the_first(ctx):
     before_rice = stock.quantity_on_hand(ctx["rice"], ctx["warehouse"])
     before_oil = stock.quantity_on_hand(ctx["oil"], ctx["warehouse"])
 
-    draft = _draft(ctx)
+    draft = _draft(ctx, customer_id=ctx["debtor"])
     draft.lines = [SaleLine(ctx["rice"], Decimal("5"), Decimal("420.00")),
                    SaleLine(ctx["oil"], Decimal("999"), Decimal("175.00"))]
     with pytest.raises(InsufficientStock):
@@ -321,7 +322,8 @@ def test_a_failure_on_the_second_line_undoes_the_first(ctx):
 def test_a_failed_sale_returns_its_invoice_number(ctx):
     sales = ctx["sales"]
     expected = sales.next_invoice_no()
-    draft = _draft(ctx)
+    # On credit, so the stock check -- not the walk-in credit rule -- is what fails.
+    draft = _draft(ctx, customer_id=ctx["debtor"])
     draft.lines = [SaleLine(ctx["rice"], Decimal("9999"), Decimal("420.00"))]
     with pytest.raises(InsufficientStock):
         sales.create(draft)
@@ -526,7 +528,8 @@ def test_selling_needs_a_signed_in_user(db):
 
 def test_a_cashier_may_sell(ctx):
     """The one thing a cashier must be able to do."""
-    ctx["auth"].create_user("zz_till", "Till Operator", "password1", Role.CASHIER)
+    ctx["auth"].create_user("zz_till", "Till Operator", "password1", Role.CASHIER,
+                            warehouse_id=ctx["warehouse"])
     cashier = AuthService()
     cashier.login("zz_till", "password1")
     sale_id = SaleService(cashier).create(_draft(ctx))
@@ -571,3 +574,57 @@ def test_the_printed_invoice_matches_the_database_row(ctx, tmp_path):
             if value > Decimal("0.00"):
                 assert f"{value:,.2f}" in text, (
                     f"{name} does not show {field} = {value:,.2f}")
+
+
+# ---------------------------------------------- cashiers and outlets (UI #2)
+
+def _cashier(ctx, username: str, warehouse_id: int | None) -> SaleService:
+    ctx["auth"].create_user(username, "Counter", "password1", Role.CASHIER,
+                            warehouse_id=warehouse_id)
+    cashier = AuthService()
+    cashier.login(username, "password1")
+    return SaleService(cashier)
+
+
+def _other_outlet(ctx) -> int:
+    others = [w.id for w in WarehouseService(ctx["auth"]).list_all(active_only=True)
+              if w.id != ctx["warehouse"]]
+    if others:
+        return others[0]
+    return WarehouseService(ctx["auth"]).create("ZZOUT", "ZZ Other outlet")
+
+
+def test_a_cashier_sells_from_their_own_outlet(ctx):
+    sales = _cashier(ctx, "zz_own_till", ctx["warehouse"])
+    assert sales.create(_draft(ctx))
+
+
+def test_a_cashier_cannot_sell_from_another_outlet(ctx):
+    sales = _cashier(ctx, "zz_other_till", ctx["warehouse"])
+    draft = _draft(ctx, warehouse_id=_other_outlet(ctx))
+    with pytest.raises(PermissionDenied, match="posted"):
+        sales.create(draft)
+    with pytest.raises(PermissionDenied):
+        sales.hold(draft)
+
+
+def test_a_cashier_with_no_outlet_cannot_sell(ctx):
+    sales = _cashier(ctx, "zz_no_till", None)
+    with pytest.raises(PermissionDenied, match="not posted"):
+        sales.create(_draft(ctx))
+
+
+def test_a_manager_may_sell_from_any_outlet(ctx):
+    ctx["auth"].create_user("zz_roaming_mgr", "Manager", "password1", Role.MANAGER,
+                            warehouse_id=ctx["warehouse"])
+    manager = AuthService()
+    manager.login("zz_roaming_mgr", "password1")
+    assert manager.can_choose_outlet()
+    manager.require_outlet(_other_outlet(ctx))          # does not raise
+
+
+def test_a_stock_shortage_names_the_product_and_outlet(ctx):
+    draft = _draft(ctx, customer_id=ctx["debtor"])
+    draft.lines = [SaleLine(ctx["rice"], Decimal("500"), Decimal("420.00"))]
+    with pytest.raises(InsufficientStock, match=r"Rice 5kg: only 100 in stock at"):
+        ctx["sales"].create(draft)

@@ -7,6 +7,7 @@ has a function key, and totals recompute in Decimal on every keystroke.
 from __future__ import annotations
 
 from decimal import Decimal
+from html import escape
 from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QPoint, QTimer, Qt
@@ -29,6 +30,7 @@ from smartpos.services.sale_service import SaleDraft, SaleLine, SaleService
 from smartpos.services.settings_service import SettingsService
 from smartpos.services.stock_service import StockService
 from smartpos.reports import invoice as invoice_report
+from smartpos.utils.formatting import quantity as fmt_quantity
 
 log = get_logger(__name__)
 
@@ -36,6 +38,9 @@ CART_COLUMNS = ["#", "Product", "Qty", "", "Price", "Disc", "Total"]
 STEP_COLUMN = 3                 # the - / + buttons live here
 QTY_STEP = Decimal("1")
 ZERO = Decimal("0.00")
+HUNDRED = Decimal("100")
+# Big enough for any bill a shop rings up; QDoubleSpinBox needs some ceiling.
+MAX_AMOUNT = 999_999_999.0
 
 # Suggestions. Short enough that the list never covers the cart, and slow
 # enough that a barcode scanner -- which types a whole code in well under
@@ -95,6 +100,13 @@ class HeldBillsDialog(QDialog):
     def _discard(self) -> None:
         self.chosen = self._selected_id()
         if self.chosen is None:
+            return
+        if QMessageBox.question(
+            self, "Discard held bill",
+            f"Throw away {self.list.currentItem().text().split()[0]}? "
+            "Its lines cannot be brought back.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            self.chosen = None
             return
         self.discard_requested = True
         self.accept()
@@ -204,7 +216,7 @@ class PosView(QWidget):
         discount_row = QHBoxLayout()
         self.discount_value = QDoubleSpinBox()
         self.discount_value.setDecimals(2)
-        self.discount_value.setMaximum(9_999_999.0)
+        self.discount_value.setMaximum(MAX_AMOUNT)
         self.discount_value.setMinimumHeight(30)
         discount_row.addWidget(self.discount_value, 1)
         self.discount_type = QComboBox()
@@ -216,7 +228,7 @@ class PosView(QWidget):
 
         self.tax = QDoubleSpinBox()
         self.tax.setDecimals(2)
-        self.tax.setMaximum(9_999_999.0)
+        self.tax.setMaximum(MAX_AMOUNT)
         self.tax.setPrefix(f"Tax {symbol} ")
         self.tax.setMinimumHeight(30)
         layout.addWidget(self.tax)
@@ -235,7 +247,7 @@ class PosView(QWidget):
 
         self.tendered = QDoubleSpinBox()
         self.tendered.setDecimals(2)
-        self.tendered.setMaximum(9_999_999.0)
+        self.tendered.setMaximum(MAX_AMOUNT)
         self.tendered.setPrefix(f"Paid {symbol} ")
         self.tendered.setMinimumHeight(34)
         layout.addWidget(self.tendered)
@@ -260,6 +272,13 @@ class PosView(QWidget):
         self.message = QLabel("")
         self.message.setObjectName("hintLabel")
         self.message.setWordWrap(True)
+        # The "Open receipt" link after a sale opens the PDF in the system
+        # viewer, where it can be printed.
+        self.message.setOpenExternalLinks(True)
+        self.message.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        # Room for the invoice line, the change and the receipt link: the
+        # change is what the cashier must read before the next customer.
+        self.message.setMinimumHeight(self.message.fontMetrics().lineSpacing() * 4)
         layout.addWidget(self.message)
 
         self.entry.returnPressed.connect(self._add_from_entry)
@@ -327,7 +346,7 @@ class PosView(QWidget):
             bits.append(f"{currency} {Decimal(str(product.sale_price)):,.2f}")
             quantity = on_hand.get(product.id)
             if quantity is not None:
-                bits.append(f"{quantity:,.3f}".rstrip("0").rstrip(".") + " in stock")
+                bits.append(f"{fmt_quantity(quantity)} in stock")
             item = QListWidgetItem("   ·   ".join(bits))
             item.setData(Qt.UserRole, product.id)
             if quantity is not None and quantity <= 0:
@@ -563,6 +582,13 @@ class PosView(QWidget):
             if product is None:
                 matches = self._products.search(term, limit=2)
                 if not matches:
+                    disabled = self._products.get_by_sku(term)
+                    if disabled is not None and not disabled.is_active:
+                        self.message.setText(
+                            f"{disabled.name} is disabled and cannot be sold. "
+                            "Re-enable it in Products first.")
+                        self._focus_entry()
+                        return
                     self.message.setText(f"Nothing matches “{term}”.")
                     self._focus_entry()
                     return
@@ -628,7 +654,12 @@ class PosView(QWidget):
         form.addRow("Quantity", quantity)
         discount = QDoubleSpinBox()
         discount.setDecimals(2)
-        discount.setMaximum(9_999_999.0)
+
+        def cap_discount() -> None:
+            # A discount can take a line to zero, never below it.
+            discount.setMaximum(quantity.value() * float(line.unit_price))
+        cap_discount()
+        quantity.valueChanged.connect(cap_discount)
         discount.setValue(float(line.discount))
         form.addRow("Line discount", discount)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -640,8 +671,9 @@ class PosView(QWidget):
             if quantity.value() <= 0:
                 del self._lines[row]
             else:
-                line.quantity = Decimal(str(quantity.value()))
-                line.discount = Decimal(str(discount.value()))
+                line.quantity = Decimal(str(quantity.value())).quantize(Decimal("0.001"))
+                line.discount = min(Decimal(str(discount.value())).quantize(ZERO),
+                                    line.gross)
             self._recalculate()
         self._focus_entry()
 
@@ -694,8 +726,7 @@ class PosView(QWidget):
         else:
             line.quantity = wanted
             self.message.setText(
-                f"{self._names.get(line.product_id, '')} \u00d7 {wanted:,.3f}"
-                .replace(".000", ""))
+                f"{self._names.get(line.product_id, '')} \u00d7 {fmt_quantity(wanted)}")
         self.message.setStyleSheet("")
         self._recalculate()
         self._reselect(row)
@@ -749,12 +780,27 @@ class PosView(QWidget):
             tendered=Decimal(str(self.tendered.value())),
             payment_method=self.method.currentData())
 
+    def _cap_discount(self) -> None:
+        """Keep the bill discount within what the bill is worth.
+
+        The service refuses more anyway; capping here stops the screen showing
+        a negative total and "change" for money that would never be handed out.
+        """
+        subtotal = sum((line.line_total for line in self._lines), ZERO)
+        ceiling = (100.0 if self.discount_type.currentData() == "percent"
+                   else float(max(subtotal, ZERO)))
+        if self.discount_value.maximum() != ceiling:
+            self.discount_value.blockSignals(True)
+            self.discount_value.setMaximum(ceiling)
+            self.discount_value.blockSignals(False)
+
     def _recalculate(self) -> None:
+        self._cap_discount()
         self.cart.setRowCount(len(self._lines))
         for row, line in enumerate(self._lines):
             cells = {0: str(row + 1),
                      1: self._names.get(line.product_id, "?"),
-                     2: f"{line.quantity:,.3f}",
+                     2: fmt_quantity(line.quantity),
                      4: f"{line.unit_price:,.2f}",
                      5: f"{line.discount:,.2f}",
                      6: f"{line.line_total:,.2f}"}
@@ -840,9 +886,12 @@ class PosView(QWidget):
         if not self._lines or self._busy:
             return
         if self._warehouse_id() is None:
-            QMessageBox.warning(self, "No outlet",
-                                "Choose the outlet you are selling from, at the "
-                                "top of the window.")
+            QMessageBox.warning(
+                self, "No outlet",
+                "Choose the outlet you are selling from, at the top of the window."
+                if self._auth.can_choose_outlet() else
+                "Your account is not posted to an outlet, so it cannot sell. "
+                "Ask an administrator to assign one on the Users screen.")
             return
 
         # Disabled while in flight: a double press must not produce two invoices.
@@ -866,10 +915,11 @@ class PosView(QWidget):
         if change > ZERO:
             summary += f"  ·  CHANGE {change:,.2f}"
 
+        receipt = None
         try:
             path = Path.home() / "SmartPOS-invoices" / f"{sale['invoice_no']}.pdf"
             # The shop's own name and footer, as set in Settings.
-            invoice_report.render_thermal(
+            receipt = invoice_report.render_thermal(
                 sale, path, shop=self._settings.shop_profile())
         except Exception:
             log.exception("The sale saved but the receipt did not render")
@@ -878,5 +928,10 @@ class PosView(QWidget):
         # Clear first, then report: _reset() would otherwise wipe the one line
         # the cashier has to read before serving the next customer.
         self._reset()
-        self.message.setText(summary)
+        text = escape(summary)
+        if receipt is not None:
+            # Opens in the system PDF viewer, which prints it.
+            text += f'<br><a href="{Path(receipt).as_uri()}">Open receipt to print</a>'
+        self.message.setText(text)
+        self.message.setToolTip(f"Receipt saved to {receipt}" if receipt else "")
         self.message.setStyleSheet("color: #047857; font-weight: 600;")

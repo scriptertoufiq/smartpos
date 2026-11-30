@@ -77,7 +77,7 @@ class SaleReturnView(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self._size_columns()
         splitter.addWidget(self.table)
 
         history_panel = QWidget()
@@ -234,9 +234,29 @@ class SaleReturnView(QWidget):
             refund.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.table.setItem(row, 5, refund)
 
-        self.table.resizeColumnsToContents()
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self._size_columns()
+        self._offer_refund_methods(sale)
         self._recalculate()
+
+    def _size_columns(self) -> None:
+        """Product takes the slack; every number column fits its heading,
+        whether or not there are rows yet."""
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for column in range(1, len(LINE_COLUMNS)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+
+    def _offer_refund_methods(self, sale: dict) -> None:
+        """A walk-in buyer has no account to credit: cash is the only refund."""
+        cash_only = self._returns.must_refund_in_cash(sale)
+        due_item = self.refund_method.model().item(
+            self.refund_method.findData(REFUND_DUE))
+        due_item.setEnabled(not cash_only)
+        if cash_only:
+            self.refund_method.setCurrentIndex(self.refund_method.findData(REFUND_CASH))
+        self.refund_method.setToolTip(
+            "A walk-in sale is refunded in cash: there is no account to credit."
+            if cash_only else "")
 
     def _fill_all(self) -> None:
         for spin, line in zip(self._spins, self._lines):

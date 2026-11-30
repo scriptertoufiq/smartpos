@@ -18,6 +18,20 @@ _JOINED = (
 )
 
 
+# What is still owed on each sale, after returns and refunds -- the same sum
+# `settlement()` makes for one sale, done in the list query so a screen of
+# invoices needs no query per row.
+_OUTSTANDING = (
+    "GREATEST(0, (s.grand_total - "
+    "  (SELECT COALESCE(SUM(r.total_amount), 0) FROM sale_returns r WHERE r.sale_id = s.id)) "
+    " - ((SELECT COALESCE(SUM(CASE WHEN p.direction = 'in' THEN p.amount ELSE -p.amount END), 0) "
+    "     FROM customer_payments p WHERE p.reference_type = 'sale' AND p.reference_id = s.id) "
+    "  - (SELECT COALESCE(SUM(p.amount), 0) FROM customer_payments p "
+    "     JOIN sale_returns r ON r.id = p.reference_id "
+    "     WHERE p.reference_type = 'sale_return' AND p.direction = 'out' AND r.sale_id = s.id)))"
+)
+
+
 class SaleRepository(BaseRepository):
     table = "sales"
 
@@ -31,7 +45,8 @@ class SaleRepository(BaseRepository):
              customer_id: int | None = None, warehouse_id: int | None = None,
              status: str | None = "completed", user_id: int | None = None,
              limit: int = 200, conn: Any = None) -> list[Row]:
-        sql = [_JOINED, "WHERE 1 = 1"]
+        sql = [_JOINED.replace("SELECT s.*,", f"SELECT s.*, {_OUTSTANDING} AS outstanding,", 1),
+               "WHERE 1 = 1"]
         params: list[Any] = []
         if status is not None:
             sql.append("AND s.status = %s")

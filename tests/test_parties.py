@@ -458,3 +458,43 @@ def test_a_cashier_may_look_but_not_edit(services):
         CustomerService(cashier).create(f"{MARK}Nope")
     with pytest.raises(PermissionDenied):
         SupplierService(cashier).create(f"{MARK}Nope")
+
+
+# --------------------------------------------- contact details (UI test #9)
+
+@pytest.mark.parametrize("phone", ["abc", "12", "01711-00000-00000-000", "017+11000000"])
+def test_a_malformed_phone_is_refused(services, phone):
+    customers, suppliers = services
+    with pytest.raises(ValidationError, match="not a phone number"):
+        customers.create(f"{MARK}Bad phone", phone=phone)
+    with pytest.raises(ValidationError, match="not a phone number"):
+        suppliers.create(f"{MARK}Bad phone", phone=phone)
+
+
+def test_a_malformed_email_is_refused(services):
+    customers, suppliers = services
+    for make in (customers.create, suppliers.create):
+        with pytest.raises(ValidationError, match="not an email"):
+            make(f"{MARK}Bad email", email="not-an-email")
+
+
+def test_real_world_phone_formats_are_accepted(services):
+    customers, _ = services
+    cid = customers.create(f"{MARK}Formatted", phone="+880 1711-223344",
+                           email="someone@example.com")
+    assert customers.get(cid).phone == "+880 1711-223344"
+
+
+def test_two_customers_cannot_share_a_phone(services):
+    customers, _ = services
+    customers.create(f"{MARK}First", phone="01711-555666")
+    with pytest.raises(ValidationError, match="already belongs to"):
+        customers.create(f"{MARK}Second", phone="01711 555 666")
+
+
+def test_keeping_your_own_phone_on_edit_is_fine(services):
+    customers, _ = services
+    cid = customers.create(f"{MARK}Keeper", phone="01711999888")
+    customers.update(cid, name=f"{MARK}Keeper", phone="01711999888",
+                     email="", address="")
+    assert customers.get(cid).phone == "01711999888"

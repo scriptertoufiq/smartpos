@@ -379,6 +379,9 @@ class ProductService:
     # ------------------------------------------------------------------- CSV
 
     def export_csv(self, path: Path, active_only: bool = False) -> int:
+        # The file carries purchase prices, which only those who manage
+        # products may see.
+        self._require()
         rows = self._repo.list_all(active_only)
         # "Grocery > Rice", not "Rice": names are unique only under a parent,
         # and the import must read back exactly the same category.

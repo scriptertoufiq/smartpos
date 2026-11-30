@@ -28,6 +28,8 @@ from smartpos.services.auth_service import AuthService
 from smartpos.services.report_service import ReportService
 from smartpos.services.stock_service import StockService
 
+from smartpos.utils.formatting import quantity as fmt_quantity
+
 log = get_logger(__name__)
 
 # One accent for the single series, plus recessive ink for everything else.
@@ -235,8 +237,8 @@ class DashboardView(QWidget):
         self.low_table.setRowCount(len(low))
         for row, item in enumerate(low):
             cells = [item["product_name"], item["warehouse_name"],
-                     f"{Decimal(str(item['quantity'])):,.3f}",
-                     f"{Decimal(str(item['reorder_level'])):,.3f}"]
+                     fmt_quantity(item["quantity"]),
+                     fmt_quantity(item["reorder_level"])]
             for column, text in enumerate(cells):
                 cell = QTableWidgetItem(text)
                 if column >= 2:

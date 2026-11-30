@@ -21,6 +21,8 @@ from smartpos.services.auth_service import AuthService
 from smartpos.services.customer_service import CustomerService
 from smartpos.services.sale_service import SaleService
 from smartpos.services.settings_service import SettingsService
+from smartpos.ui.widgets.outlet_filter import build_outlet_filter, load_outlets, select_outlet
+from smartpos.utils.formatting import quantity as fmt_quantity
 
 log = get_logger(__name__)
 
@@ -59,6 +61,9 @@ class SaleListView(QWidget):
         self.date_to.setCalendarPopup(True)
         self.date_to.setMinimumHeight(32)
         bar.addWidget(self.date_to)
+
+        self.outlet = build_outlet_filter()
+        bar.addWidget(self.outlet)
 
         self.customer_filter = QComboBox()
         self.customer_filter.setMinimumHeight(32)
@@ -121,6 +126,7 @@ class SaleListView(QWidget):
         self.date_from.dateChanged.connect(self.refresh)
         self.date_to.dateChanged.connect(self.refresh)
         self.customer_filter.currentIndexChanged.connect(self.refresh)
+        self.outlet.currentIndexChanged.connect(self.refresh)
         self.status_filter.currentIndexChanged.connect(self.refresh)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.receipt_button.clicked.connect(lambda: self._render(thermal=True))
@@ -157,6 +163,12 @@ class SaleListView(QWidget):
 
     # -------------------------------------------------------------- actions
 
+    def follow_outlet(self, warehouse_id: int | None, refresh: bool = True) -> None:
+        """Show the outlet chosen in the top bar (see MainWindow)."""
+        load_outlets(self.outlet)
+        if select_outlet(self.outlet, warehouse_id) and refresh:
+            self.refresh()
+
     def refresh(self) -> None:
         """Reload this screen's data from its service."""
         try:
@@ -164,6 +176,7 @@ class SaleListView(QWidget):
                 date_from=self.date_from.date().toPyDate(),
                 date_to=self.date_to.date().toPyDate(),
                 customer_id=self.customer_filter.currentData(),
+                warehouse_id=self.outlet.currentData(),
                 limit=500)
             wanted = self.status_filter.currentData()
             if wanted:
@@ -198,8 +211,8 @@ class SaleListView(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
 
         total = sum(Decimal(str(s["grand_total"])) for s in rows)
-        outstanding = sum(Decimal(str(s["grand_total"])) - Decimal(str(s["paid_amount"]))
-                          for s in rows)
+        # After returns and refunds, not just total less paid.
+        outstanding = sum(Decimal(str(s["outstanding"])) for s in rows)
         self.status.setText(
             f"{len(rows)} sale(s) · {symbol} {total:,.2f} billed · "
             f"{symbol} {outstanding:,.2f} outstanding")
@@ -210,8 +223,11 @@ class SaleListView(QWidget):
         chosen = sale is not None
         self.receipt_button.setEnabled(chosen)
         self.invoice_button.setEnabled(chosen)
+        # Returns and refunds change what is owed, so this asks for the real
+        # balance rather than comparing the total with what was paid.
         self.collect_button.setEnabled(
-            chosen and Decimal(str(sale["grand_total"])) > Decimal(str(sale["paid_amount"])))
+            chosen and Decimal(str(sale.get("outstanding", 0))) > 0
+            and self._auth.can("sale.create"))
 
         if not chosen:
             self.items.setRowCount(0)
@@ -229,7 +245,7 @@ class SaleListView(QWidget):
         self.items.setRowCount(len(rows))
         for r, item_row in enumerate(rows):
             cells = [item_row["sku"], item_row["product_name"],
-                     f"{Decimal(str(item_row['quantity'])):,.3f}",
+                     fmt_quantity(item_row["quantity"]),
                      f"{Decimal(str(item_row['unit_price'])):,.2f}",
                      f"{Decimal(str(item_row['discount'])):,.2f}",
                      f"{Decimal(str(item_row['line_total'])):,.2f}"]
@@ -266,8 +282,17 @@ class SaleListView(QWidget):
         sale = self._selected()
         if sale is None:
             return
-        outstanding = (Decimal(str(sale["grand_total"]))
-                       - Decimal(str(sale["paid_amount"])))
+        try:
+            outstanding = self._sales.outstanding(sale["id"])
+        except Exception as exc:
+            self._report(exc)
+            return
+        if outstanding <= 0:
+            QMessageBox.information(
+                self, "Nothing to collect",
+                f"{sale['invoice_no']} is settled; nothing is left to collect.")
+            self.refresh()
+            return
         from PyQt5.QtWidgets import QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout
 
         dialog = QDialog(self)

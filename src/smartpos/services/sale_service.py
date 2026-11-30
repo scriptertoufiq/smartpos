@@ -129,7 +129,24 @@ class SaleService:
         if row is None:
             return None
         row["items"] = self._items.for_sale(sale_id)
+        self._attach_settlement(row)
         return row
+
+    def outstanding(self, sale_id: int) -> Decimal:
+        """Left to collect on a sale, after returns and refunds."""
+        parts = self._repo.settlement(sale_id)
+        return max(ZERO, sale_outstanding(parts)) if parts else ZERO
+
+    def _attach_settlement(self, row: dict) -> None:
+        """What has happened to the invoice since it was printed: returns,
+        refunds and what is really still owed. A reprint must show these."""
+        parts = self._repo.settlement(row["id"])
+        if not parts:
+            return
+        row["returned_amount"] = parts["returned"]
+        row["refunded_amount"] = parts["refunded"]
+        row["outstanding"] = (max(ZERO, sale_outstanding(parts))
+                              if row.get("status") == str(SaleStatus.COMPLETED) else ZERO)
 
     def get_by_invoice(self, invoice_no: str) -> dict | None:
         """Used by the return screen, which starts from an invoice number."""
@@ -137,6 +154,7 @@ class SaleService:
         if row is None:
             return None
         row["items"] = self._items.for_sale(row["id"])
+        self._attach_settlement(row)
         return row
 
     def list(self, **filters) -> list[dict]:
@@ -162,6 +180,7 @@ class SaleService:
         want of stock) leaves the held bill exactly where it was.
         """
         actor = self._require()
+        self._auth.require_outlet(draft.warehouse_id)
         self._validate(draft)
 
         with transaction() as conn:
@@ -186,6 +205,7 @@ class SaleService:
         actor = self._require()
         if not draft.lines:
             raise ValidationError("There is nothing to hold.")
+        self._auth.require_outlet(draft.warehouse_id)
         self._validate(draft, require_payment=False)
 
         with transaction() as conn:
@@ -227,6 +247,7 @@ class SaleService:
             if held["status"] != str(SaleStatus.HELD):
                 raise ValidationError(
                     f"{held['invoice_no']} has already been {held['status']}.")
+            self._auth.require_outlet(held["warehouse_id"])
 
             items = self._items.for_sale(sale_id, conn)
             for item in items:

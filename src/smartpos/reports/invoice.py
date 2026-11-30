@@ -51,7 +51,57 @@ def _shop(shop: dict | None) -> dict:
         "phone": pick("phone", "shop_phone"),
         "currency": pick("currency", "currency_symbol", fallback="BDT"),
         "footer": pick("footer", "invoice_footer", fallback="Thank you."),
+        "logo": pick("logo", "shop_logo"),
     }
+
+
+def _logo(info: dict):
+    """The shop's logo as a reportlab image, or None if unset or unreadable.
+
+    A missing or broken logo file must never stop a receipt printing.
+    """
+    path = info.get("logo")
+    if not path or not Path(path).is_file():
+        return None
+    try:
+        from reportlab.lib.utils import ImageReader
+        image = ImageReader(path)
+        image.getSize()
+        return image
+    except Exception:
+        log.warning("Logo %s could not be read; printing without it", path)
+        return None
+
+
+def _fit(image, max_w: float, max_h: float) -> tuple[float, float]:
+    width, height = image.getSize()
+    scale = min(max_w / width, max_h / height)
+    return width * scale, height * scale
+
+
+def _settlement_rows(sale: dict) -> list[tuple[str, Decimal]]:
+    """What follows "Paid": change, returns, refunds and what is still owed.
+
+    The sale row's paid_amount is fixed at the till. Returns and refunds
+    happen later, so a reprint reads them from the settlement the service
+    attaches; without it (an old caller) the receipt says what the till said.
+    """
+    rows: list[tuple[str, Decimal]] = []
+    if _money(sale.get("change_amount")) > ZERO:
+        rows.append(("Change", _money(sale["change_amount"])))
+    returned = _money(sale.get("returned_amount"))
+    if returned > ZERO:
+        rows.append(("Returned", -returned))
+    refunded = _money(sale.get("refunded_amount"))
+    if refunded > ZERO:
+        rows.append(("Refunded", -refunded))
+    if "outstanding" in sale:
+        due = _money(sale["outstanding"])
+    else:
+        due = _money(sale["grand_total"]) - _money(sale["paid_amount"])
+    if due > ZERO:
+        rows.append(("Still due", due))
+    return rows
 
 
 def _require_sale(sale: dict) -> None:
@@ -67,13 +117,23 @@ def render_thermal(sale: dict, output: Path, shop: dict | None = None) -> Path:
     info = _shop(shop)
     items = sale["items"]
 
+    logo = _logo(info)
+    logo_size = _fit(logo, THERMAL_WIDTH - 2 * MARGIN, 16 * mm) if logo else (0, 0)
+    extras = len(_settlement_rows(sale))
+
     # 80mm roll: header, one row per line, then the totals block.
-    height = (46 * mm) + (len(items) * 5 * mm) + (34 * mm)
+    height = ((46 * mm) + (len(items) * 5 * mm) + (34 * mm)
+              + (logo_size[1] + 3 * mm if logo else 0) + extras * 3.6 * mm)
     output.parent.mkdir(parents=True, exist_ok=True)
     pdf = canvas.Canvas(str(output), pagesize=(THERMAL_WIDTH, height))
 
     y = height - 8 * mm
     centre = THERMAL_WIDTH / 2
+    if logo:
+        top = height - 4 * mm
+        pdf.drawImage(logo, centre - logo_size[0] / 2, top - logo_size[1],
+                      *logo_size, mask="auto")
+        y = top - logo_size[1] - 5 * mm
 
     pdf.setFont("Helvetica-Bold", 11)
     pdf.drawCentredString(centre, y, info["name"])
@@ -145,12 +205,8 @@ def render_thermal(sale: dict, output: Path, shop: dict | None = None) -> Path:
 
     row(f"TOTAL ({info['currency']})", _money(sale["grand_total"]), bold=True)
     row("Paid", _money(sale["paid_amount"]))
-    if _money(sale["change_amount"]) > ZERO:
-        row("Change", _money(sale["change_amount"]))
-
-    due = _money(sale["grand_total"]) - _money(sale["paid_amount"])
-    if due > ZERO:
-        row("Still due", due)
+    for label, value in _settlement_rows(sale):
+        row(label, value)
 
     y -= 2 * mm
     pdf.setFont("Helvetica-Oblique", 6.5)
@@ -174,28 +230,40 @@ def render_a4(sale: dict, output: Path, shop: dict | None = None) -> Path:
     pdf = canvas.Canvas(str(output), pagesize=A4)
     width, height = A4
     left, right = 20 * mm, width - 20 * mm
-    y = height - 22 * mm
+    top = height - 22 * mm
+    y = top
+
+    # Left block: logo, shop name, address. Right block: INVOICE, number,
+    # date. The rule goes under whichever block is taller, so it can never
+    # run through the date.
+    text_left = left
+    logo = _logo(info)
+    if logo:
+        logo_w, logo_h = _fit(logo, 40 * mm, 20 * mm)
+        pdf.drawImage(logo, left, top + 6 * mm - logo_h, logo_w, logo_h, mask="auto")
+        text_left = left + logo_w + 5 * mm
+        y = min(y, top + 6 * mm - logo_h)
 
     pdf.setFont("Helvetica-Bold", 18)
-    pdf.drawString(left, y, info["name"])
-    pdf.setFont("Helvetica-Bold", 14)
-    pdf.drawRightString(right, y, "INVOICE")
-    y -= 6 * mm
-
+    pdf.drawString(text_left, top, info["name"])
+    left_y = top - 6 * mm
     pdf.setFont("Helvetica", 9)
     for text in (info["address"], info["phone"]):
         if text:
-            pdf.drawString(left, y, text)
-            y -= 4.5 * mm
+            pdf.drawString(text_left, left_y, text)
+            left_y -= 4.5 * mm
 
+    pdf.setFont("Helvetica-Bold", 14)
+    pdf.drawRightString(right, top, "INVOICE")
     pdf.setFont("Helvetica-Bold", 10)
-    pdf.drawRightString(right, height - 28 * mm, sale["invoice_no"])
+    pdf.drawRightString(right, top - 6 * mm, sale["invoice_no"])
     when = sale.get("sale_date")
     pdf.setFont("Helvetica", 9)
-    pdf.drawRightString(right, height - 33 * mm,
+    pdf.drawRightString(right, top - 11 * mm,
                         when.strftime("%d %b %Y, %H:%M") if when else "")
+    right_y = top - 11 * mm - 4.5 * mm
 
-    y -= 4 * mm
+    y = min(y, left_y, right_y) - 2 * mm
     pdf.line(left, y, right, y)
     y -= 7 * mm
 
@@ -257,11 +325,8 @@ def render_a4(sale: dict, output: Path, shop: dict | None = None) -> Path:
         total_row("Tax", _money(sale["tax_amount"]))
     total_row(f"Total ({info['currency']})", _money(sale["grand_total"]), bold=True)
     total_row("Paid", _money(sale["paid_amount"]))
-    if _money(sale["change_amount"]) > ZERO:
-        total_row("Change", _money(sale["change_amount"]))
-    due = _money(sale["grand_total"]) - _money(sale["paid_amount"])
-    if due > ZERO:
-        total_row("Still due", due)
+    for label, value in _settlement_rows(sale):
+        total_row(label, value)
 
     pdf.setFont("Helvetica-Oblique", 8)
     pdf.drawCentredString(width / 2, 16 * mm, info["footer"])

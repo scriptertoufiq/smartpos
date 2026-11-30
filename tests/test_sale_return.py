@@ -444,3 +444,80 @@ def test_a_cashier_cannot_process_a_return(ctx):
     with pytest.raises(PermissionDenied):
         SaleReturnService(cashier).create(
             ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("1"))]))
+
+
+# ------------------------------------------------- walk-in refunds (UI test #1)
+
+def test_a_walk_in_return_cannot_be_a_due_adjustment(ctx):
+    """The walk-in account is shared: a credit parked there reaches nobody."""
+    returns, customers = ctx["returns"], ctx["customers"]
+    sale_id = _sell(ctx, "2")                                  # walk-in, paid in full
+    walk_in = customers.get_walk_in()
+    before = customers.due_balance(walk_in.id)
+    item_id = returns.returnable_quantities(sale_id)[0].sale_item_id
+
+    with pytest.raises(ValidationError, match="walk-in"):
+        returns.create(ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("1"))],
+                                   refund_method=REFUND_DUE))
+    assert customers.due_balance(walk_in.id) == before
+    assert returns.returnable_quantities(sale_id)[0].already_returned == 0
+
+
+def test_a_walk_in_return_is_refunded_in_cash(ctx):
+    returns, customers = ctx["returns"], ctx["customers"]
+    sale_id = _sell(ctx, "2")
+    walk_in = customers.get_walk_in()
+    before = customers.due_balance(walk_in.id)
+    sale = ctx["sales"].get(sale_id)
+    assert returns.must_refund_in_cash(sale)
+
+    item_id = returns.returnable_quantities(sale_id)[0].sale_item_id
+    returns.create(ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("1"))],
+                               refund_method=REFUND_CASH))
+    assert customers.due_balance(walk_in.id) == before        # square, not in credit
+
+
+def test_a_named_customer_may_take_a_due_adjustment(ctx):
+    cid = ctx["customers"].create(f"{MARK} Named")
+    sale = ctx["sales"].get(_sell(ctx, "1", tendered="0", customer_id=cid))
+    assert not ctx["returns"].must_refund_in_cash(sale)
+
+
+# ------------------------------------------ the sale after a return (UI #3, #4)
+
+def test_a_reprint_knows_what_was_returned_and_what_is_owed(ctx):
+    """A part-paid credit sale, fully returned, owes nothing -- the receipt
+    used to say "Still due" for the unpaid part."""
+    cid = ctx["customers"].create(f"{MARK} Partial")
+    sale_id = _sell(ctx, "1", tendered="100", customer_id=cid)  # 420 billed, 100 paid
+    sales, returns = ctx["sales"], ctx["returns"]
+    assert sales.outstanding(sale_id) == Decimal("320.00")
+
+    item_id = returns.returnable_quantities(sale_id)[0].sale_item_id
+    returns.create(ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("1"))],
+                               refund_method=REFUND_DUE))
+
+    sale = sales.get(sale_id)
+    assert sale["returned_amount"] == Decimal("420.00")
+    assert sale["outstanding"] == Decimal("0.00")
+    assert sales.outstanding(sale_id) == Decimal("0.00")
+    listed = next(s for s in sales.list(customer_id=cid) if s["id"] == sale_id)
+    assert Decimal(str(listed["outstanding"])) == Decimal("0.00")
+
+
+def test_the_printed_receipt_shows_the_return_and_no_false_due(ctx, tmp_path):
+    from smartpos.reports.invoice import _settlement_rows, render_a4, render_thermal
+
+    cid = ctx["customers"].create(f"{MARK} Receipt")
+    sale_id = _sell(ctx, "1", tendered="100", customer_id=cid)
+    returns = ctx["returns"]
+    item_id = returns.returnable_quantities(sale_id)[0].sale_item_id
+    returns.create(ReturnDraft(sale_id, [ReturnLine(item_id, Decimal("1"))],
+                               refund_method=REFUND_DUE))
+    sale = ctx["sales"].get(sale_id)
+
+    labels = dict(_settlement_rows(sale))
+    assert labels["Returned"] == Decimal("-420.00")
+    assert "Still due" not in labels
+    assert render_thermal(sale, tmp_path / "r.pdf").stat().st_size > 0
+    assert render_a4(sale, tmp_path / "a.pdf").stat().st_size > 0

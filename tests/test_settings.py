@@ -189,10 +189,20 @@ def test_a_logo_path_must_point_at_a_real_file(svc):
 
 
 def test_a_logo_path_that_exists_is_accepted(svc, tmp_path):
+    from PIL import Image
+
     logo = tmp_path / "logo.png"
-    logo.write_bytes(b"not really a png, but it is a file")
+    Image.new("RGB", (40, 20), (30, 30, 200)).save(logo)
     svc.save({"shop_logo": str(logo)})
     assert svc.all(refresh=True)["shop_logo"] == str(logo)
+
+
+def test_a_logo_that_is_not_an_image_is_refused(svc, tmp_path):
+    """It would be accepted, then silently missing from every invoice."""
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"not really a png, but it is a file")
+    with pytest.raises(ValidationError, match="not an image"):
+        svc.save({"shop_logo": str(logo)})
 
 
 def test_clearing_the_logo_is_allowed(svc):

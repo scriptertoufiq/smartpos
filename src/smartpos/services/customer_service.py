@@ -24,6 +24,7 @@ from smartpos.db.user_repository import ActivityLogRepository
 from smartpos.models.customer import Customer
 from smartpos.services.auth_service import AuthService
 from smartpos.services.settlement import customer_due, refresh_sale, sale_outstanding
+from smartpos.utils.validators import clean_email, clean_phone
 
 log = get_logger(__name__)
 
@@ -101,9 +102,10 @@ class CustomerService:
         with transaction() as conn:
             if self._repo.name_taken(name, conn=conn):
                 raise ValidationError(f"A customer called {name!r} already exists.")
+            phone = self._clean_phone(phone, None, conn)
             customer_id = self._repo.insert(
-                {"name": name, "phone": (phone or "").strip() or None,
-                 "email": (email or "").strip() or None,
+                {"name": name, "phone": phone,
+                 "email": clean_email(email),
                  "address": (address or "").strip() or None,
                  "opening_balance": opening}, conn)
             self._audit.record(actor.id, "customer.create", "customers",
@@ -134,9 +136,12 @@ class CustomerService:
                         raise ValidationError(
                             f"A customer called {cleaned!r} already exists.")
                     changes["name"] = cleaned
-            for key, value in (("phone", phone), ("email", email), ("address", address)):
-                if value is not None:
-                    changes[key] = value.strip() or None
+            if phone is not None:
+                changes["phone"] = self._clean_phone(phone, customer_id, conn)
+            if email is not None:
+                changes["email"] = clean_email(email)
+            if address is not None:
+                changes["address"] = address.strip() or None
             if opening_balance is not None:
                 changes["opening_balance"] = self._amount(
                     opening_balance, "Opening balance", allow_negative=True)
@@ -246,6 +251,20 @@ class CustomerService:
             self._repo.delete(customer_id, conn)
 
     # -------------------------------------------------------------- internals
+
+    def _clean_phone(self, phone: str | None, exclude_id: int | None, conn) -> str | None:
+        """Validate a phone number and refuse one another customer already uses.
+
+        The phone is how a shop finds a customer at the counter; two records
+        answering to one number means payments land on the wrong one.
+        """
+        phone = clean_phone(phone)
+        if phone is not None:
+            other = self._repo.phone_taken(phone, exclude_id, conn)
+            if other is not None:
+                raise ValidationError(
+                    f"{phone} already belongs to {other['name']}.")
+        return phone
 
     def _require(self):
         if self._auth is None:

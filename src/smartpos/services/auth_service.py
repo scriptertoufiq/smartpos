@@ -95,6 +95,12 @@ class AuthService:
         self._users = UserRepository()
         self._audit = ActivityLogRepository()
         self._current: User | None = None
+        # Called with a message when the session is ended from outside -- an
+        # admin disabled the account -- so the window can go back to sign-in.
+        self._session_listeners: list = []
+
+    def on_session_ended(self, callback) -> None:
+        self._session_listeners.append(callback)
 
     # ---------------------------------------------------------------- session
 
@@ -174,6 +180,29 @@ class AuthService:
             )
         return self._current
 
+    def can_choose_outlet(self) -> bool:
+        """Cashiers work the outlet they are posted to; everyone else may switch."""
+        return self._current is not None and self._current.role is not Role.CASHIER
+
+    def require_outlet(self, warehouse_id: int | None) -> None:
+        """Refuse a cashier trading from anywhere but their own outlet.
+
+        Each outlet's stock and cash are counted separately. A cashier who can
+        ring a sale up against another outlet makes both counts wrong.
+        """
+        user = self._current
+        if user is None:
+            raise PermissionDenied("You must sign in first.")
+        if user.role is not Role.CASHIER:
+            return
+        if user.warehouse_id is None:
+            raise PermissionDenied(
+                "Your account is not posted to an outlet, so it cannot sell. "
+                "Ask an administrator to assign one on the Users screen.")
+        if warehouse_id != user.warehouse_id:
+            raise PermissionDenied(
+                "A cashier can only sell from the outlet they are posted to.")
+
     def _refresh_current(self) -> None:
         """Re-read the signed-in account before any write.
 
@@ -186,8 +215,13 @@ class AuthService:
             log.warning("Session ended: %s was disabled or removed",
                         self._current.username)
             self._current = None
-            raise PermissionDenied(
-                "This account has been disabled. Ask an administrator to enable it.")
+            message = "This account has been disabled. Ask an administrator to enable it."
+            for callback in self._session_listeners:
+                try:
+                    callback(message)
+                except Exception:
+                    log.exception("A session-ended listener failed")
+            raise PermissionDenied(message)
         self._current = _to_model(row)
 
     # ------------------------------------------------------------ user CRUD

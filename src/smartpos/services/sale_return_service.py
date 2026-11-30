@@ -19,7 +19,7 @@ from smartpos.core.constants import MovementType
 from smartpos.core.exceptions import ValidationError
 from smartpos.core.logging import get_logger
 from smartpos.db.connection import transaction
-from smartpos.db.party_repository import CustomerPaymentRepository
+from smartpos.db.party_repository import CustomerPaymentRepository, CustomerRepository
 from smartpos.db.sale_repository import SaleItemRepository, SaleRepository
 from smartpos.db.sale_return_repository import (
     SaleReturnItemRepository,
@@ -119,6 +119,7 @@ class SaleReturnService:
         self._sales = SaleRepository()
         self._sale_items = SaleItemRepository()
         self._payments = CustomerPaymentRepository()
+        self._customers = CustomerRepository()
         self._sequences = SequenceRepository()
         self._audit = ActivityLogRepository()
         self._stock = StockService(auth)
@@ -207,6 +208,12 @@ class SaleReturnService:
                 raise ValidationError(
                     f"{sale['invoice_no']} is {sale['status']}; only a completed "
                     "sale can be returned against.")
+            if draft.refund_method == REFUND_DUE and self._is_walk_in(sale, conn):
+                # The walk-in account is shared by every anonymous buyer. A
+                # credit parked there is money nobody can ever claim back.
+                raise ValidationError(
+                    f"{sale['invoice_no']} was sold to the walk-in customer, who "
+                    "has no account to credit. Refund the money in cash.")
 
             # Lock every existing return row for this sale, then re-read the
             # totals. A second manager working the same invoice waits here.
@@ -309,7 +316,15 @@ class SaleReturnService:
         log.info("Return %s against %s: %s", reference_no, sale["invoice_no"], total)
         return return_id
 
+    def must_refund_in_cash(self, sale: dict) -> bool:
+        """True when the sale's buyer has no account a due adjustment could use."""
+        return self._is_walk_in(sale)
+
     # -------------------------------------------------------------- internals
+
+    def _is_walk_in(self, sale: dict, conn=None) -> bool:
+        walk_in = self._customers.get_walk_in(conn)
+        return walk_in is not None and sale["customer_id"] == walk_in["id"]
 
     def _require(self):
         if self._auth is None:

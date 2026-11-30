@@ -90,6 +90,7 @@ class SettingsView(QWidget):
             if key == "shop_logo":
                 picker = QHBoxLayout()
                 picker.setSpacing(6)
+                picker.setContentsMargins(0, 0, 0, 0)   # line up with the other fields
                 picker.addWidget(field, 1)
                 browse = QPushButton("Browse…")
                 browse.setMinimumWidth(92)        # it was squeezed to "Krowse"

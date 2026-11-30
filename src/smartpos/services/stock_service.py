@@ -31,6 +31,7 @@ from smartpos.db.stock_repository import (
 )
 from smartpos.db.user_repository import ActivityLogRepository
 from smartpos.services.auth_service import AuthService
+from smartpos.utils.formatting import quantity as fmt_quantity
 
 log = get_logger(__name__)
 
@@ -88,8 +89,10 @@ class StockService:
         new_balance = current + quantity
 
         if new_balance < ZERO and movement_type not in ALLOW_NEGATIVE:
+            product, outlet = self._stock.describe(product_id, warehouse_id, conn)
             raise InsufficientStock(
-                f"Only {current:g} in stock; this would take it to {new_balance:g}.")
+                f"{product}: only {fmt_quantity(current)} in stock at {outlet}; "
+                f"{fmt_quantity(-quantity)} would take it to {fmt_quantity(new_balance)}.")
 
         self._stock.set_quantity(product_id, warehouse_id, new_balance, conn)
         self._movements.record(

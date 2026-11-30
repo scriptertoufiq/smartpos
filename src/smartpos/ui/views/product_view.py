@@ -41,11 +41,14 @@ from smartpos.ui.widgets.form_page import (
     PAGE_FORM, PAGE_LIST, FormCard, FormPage,
 )
 
+from smartpos.utils.formatting import quantity as fmt_quantity
+
 log = get_logger(__name__)
 
 COLUMNS = ["SKU", "Name", "Category", "Unit", "Cost", "Price", "Tax %",
            "Reorder", "Barcode", "Status"]
 MONEY_COLUMNS = {4, 5, 6, 7}
+COST_COLUMN = 4
 THUMB = 36            # list thumbnail, logical pixels
 PREVIEW = 140         # form preview
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
@@ -171,8 +174,10 @@ The list and the create/edit form are two pages of one screen; see
 
         writable = auth.can("product.manage")
         for b in (self.add_button, self.edit_button, self.barcode_button,
-                  self.toggle_button, self.import_button):
+                  self.toggle_button, self.import_button, self.export_button):
             b.setVisible(writable)
+        # Purchase cost is the shop's margin; the counter sees the price only.
+        self.table.setColumnHidden(COST_COLUMN, not writable)
 
         self._load_categories()
         return page
@@ -367,7 +372,7 @@ The list and the create/edit form are two pages of one screen; see
                 getattr(p, "category_name", None) or "—",
                 getattr(p, "unit_name", None) or "—",
                 f"{p.purchase_price:,.2f}", f"{p.sale_price:,.2f}",
-                f"{p.tax_rate:,.2f}", f"{p.reorder_level:,.3f}",
+                f"{p.tax_rate:,.2f}", fmt_quantity(p.reorder_level),
                 p.barcode or "—",
                 "Active" if p.is_active else "Disabled",
             ]
@@ -472,6 +477,14 @@ The list and the create/edit form are two pages of one screen; see
 
     def _save(self) -> None:
         v = self._form_values()
+        if (v["sale_price"] < v["purchase_price"] and QMessageBox.question(
+                self, "Price below cost",
+                f"The price ({v['sale_price']:,.2f}) is less than the cost "
+                f"({v['purchase_price']:,.2f}), so every sale loses money.\n\n"
+                "Save it anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes):
+            self.f_price.setFocus()
+            return
         self.card.set_busy(True)
         try:
             if self._editing is None:
