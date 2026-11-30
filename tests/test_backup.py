@@ -318,3 +318,156 @@ def test_the_dump_replays_cleanly_twice(ctx):
     text = dump.read_text(encoding="utf-8")
     assert text.count("DROP TABLE IF EXISTS `products`") == 1
     assert "DROP VIEW IF EXISTS `v_cash_movements`" in text
+
+
+# ------------------------------------------------ product images in backups
+
+@pytest.fixture
+def media(ctx, tmp_path):
+    """Point MEDIA_DIR and BACKUP_DIR at a scratch folder for one test."""
+    import dataclasses
+
+    from smartpos import config
+
+    original = config.get_settings()
+    root = tmp_path / "media"
+    config.set_settings(dataclasses.replace(
+        original, media_dir=root, backup_dir=tmp_path / "backups"))
+    yield root
+    config.set_settings(original)
+
+
+def _image(path: Path, colour=(200, 30, 30)) -> Path:
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (20, 20), colour).save(path)
+    return path
+
+
+def test_a_backup_carries_the_product_images(ctx, media):
+    from smartpos.services.backup_service import media_archive_for
+
+    _image(media / "products" / "1-aaaa.jpg")
+    _image(media / "products" / "2-bbbb.jpg")
+    dump = ctx["backup"].create_backup()
+    archive = media_archive_for(dump)
+
+    import zipfile
+    with zipfile.ZipFile(archive) as zipped:
+        assert sorted(zipped.namelist()) == ["products/1-aaaa.jpg", "products/2-bbbb.jpg"]
+    listed = ctx["backup"].list_backups()[0]
+    assert listed["media"] == archive and listed["media_kb"] > 0
+
+
+def test_no_images_means_no_archive(ctx, media):
+    from smartpos.services.backup_service import media_archive_for
+
+    dump = ctx["backup"].create_backup()
+    assert not media_archive_for(dump).exists()
+    assert ctx["backup"].list_backups()[0]["media"] is None
+
+
+def test_restoring_images_brings_back_a_replaced_picture(ctx, media):
+    """Replacing an image deletes the old file; the backup must still have it."""
+    from smartpos.services.backup_service import media_archive_for
+
+    old = _image(media / "products" / "7-old.jpg")
+    original = old.read_bytes()
+    dump = ctx["backup"].create_backup()
+
+    old.unlink()                                         # what a replacement does
+    _image(media / "products" / "7-new.jpg", (0, 0, 255))
+    restored = ctx["backup"]._restore_media(media_archive_for(dump))
+
+    assert restored == 1
+    assert old.read_bytes() == original
+    assert (media / "products" / "7-new.jpg").exists()   # later images are left alone
+
+
+@pytest.mark.parametrize("name", ["../escape.jpg", "/abs.jpg", "products/../../x.jpg"])
+def test_an_archive_with_unsafe_paths_is_refused(ctx, media, tmp_path, name):
+    import zipfile
+
+    archive = tmp_path / "evil.media.zip"
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr(name, b"x")
+    with pytest.raises(ValidationError, match="unsafe path"):
+        ctx["backup"]._check_media(archive)
+    assert not (tmp_path / "escape.jpg").exists()
+
+
+def test_a_damaged_image_archive_stops_the_restore_before_the_database(ctx, media):
+    from smartpos.services.backup_service import media_archive_for
+
+    dump = ctx["backup"].create_backup()
+    media_archive_for(dump).write_bytes(b"not a zip")
+    with pytest.raises(ValidationError, match="damaged"):
+        ctx["backup"].restore_backup(dump, CONFIRMATION)
+    # Refused before the safety copy, so nothing was touched at all.
+    assert not list(dump.parent.glob("*before_restore*"))
+
+
+def test_deleting_a_backup_deletes_its_images_too(ctx, media):
+    from smartpos.services.backup_service import media_archive_for
+
+    _image(media / "products" / "3-cccc.jpg")
+    dump = ctx["backup"].create_backup()
+    ctx["backup"].delete_backup(dump)
+    assert not dump.exists() and not media_archive_for(dump).exists()
+
+
+# ------------------------------------------------------ mysqldump, half-done
+
+def _fake_mysqldump(tmp_path: Path, body: str) -> str:
+    script = tmp_path / "mysqldump"
+    script.write_text("#!/bin/sh\n" + body + "\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_a_failing_mysqldump_leaves_no_file_behind(ctx, monkeypatch, tmp_path):
+    fake = _fake_mysqldump(tmp_path, "echo 'CREATE TABLE half'; echo 'disk full' >&2; exit 2")
+    monkeypatch.setattr(BackupService, "_mysqldump_path", staticmethod(lambda: fake))
+    target = ctx["dir"] / "smartpos_partial.sql"
+    with pytest.raises(ValidationError, match="disk full"):
+        ctx["backup"].create_backup(target)
+    assert not target.exists()
+    assert not list(ctx["dir"].glob("*.part"))
+
+
+def test_a_good_mysqldump_run_is_renamed_into_place(ctx, monkeypatch, tmp_path):
+    fake = _fake_mysqldump(tmp_path, "echo 'CREATE TABLE ok (id INT);'")
+    monkeypatch.setattr(BackupService, "_mysqldump_path", staticmethod(lambda: fake))
+    target = ctx["dir"] / "smartpos_whole.sql"
+    ctx["backup"].create_backup(target)
+    assert "CREATE TABLE ok" in target.read_text()
+    assert not list(ctx["dir"].glob("*.part"))
+
+
+def test_preparing_views_for_a_restore_leaves_them_working(ctx):
+    """The ownership step re-creates each view unchanged; it must still answer.
+
+    (On a Docker install the view is owned by root, which the app account
+    cannot drop; that case is exercised by hand -- the test account cannot
+    create a root-owned view to reproduce it.)
+    """
+    with connection.get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM v_cash_movements")
+        before = cur.fetchone()[0]
+        cur.close()
+    ctx["backup"]._take_ownership_of_views()
+    with connection.get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM v_cash_movements")
+        assert cur.fetchone()[0] == before
+        cur.execute("SELECT DEFINER FROM information_schema.VIEWS "
+                    "WHERE TABLE_SCHEMA = DATABASE()")
+        cur.fetchall()
+        cur.execute("SELECT CURRENT_USER()")
+        me = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*) FROM information_schema.VIEWS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND DEFINER <> %s", (me,))
+        assert cur.fetchone()[0] == 0
+        cur.close()

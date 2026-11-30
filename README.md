@@ -107,6 +107,20 @@ carry the most weight:
 always written together, in one transaction, through
 `StockService.apply_movement()`.
 
+## Backups
+
+```bash
+python scripts/backup.py              # take a backup
+python scripts/backup.py --list
+python scripts/backup.py --restore backups/smartpos_<stamp>.sql
+```
+
+A backup is two files in `BACKUP_DIR`: `smartpos_<stamp>.sql` (the database)
+and, when products have pictures, `smartpos_<stamp>.media.zip` (the images from
+`MEDIA_DIR`). **Copy both** when moving to another machine; a restore puts back
+both. Before replacing anything, a restore saves the current database and
+images as `smartpos_before_restore_<stamp>.*`.
+
 ## Build order
 
 Whole-system design (context, data flow, process, UI, security):

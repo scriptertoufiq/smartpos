@@ -8,6 +8,9 @@ accident waiting to happen. Reaching for a terminal is the friction.
     python scripts/backup.py                 take a backup
     python scripts/backup.py --list          show what has been taken
     python scripts/backup.py --restore FILE  replace the database (asks first)
+
+Each backup is a .sql file plus, when there are product images, a .media.zip
+of the same name beside it. Copy both when moving to another machine.
 """
 
 from __future__ import annotations
@@ -53,8 +56,10 @@ def main(argv: list[str]) -> int:
                 return 0
             print(f"{len(backups)} backup(s) in {service.backup_dir()}:")
             for item in backups:
+                images = (f"  + images {item['media_kb']:,.1f} KB"
+                          if item["media"] else "  (no images)")
                 print(f"  {item['taken_at']:%d %b %Y %H:%M}  "
-                      f"{item['size_kb']:>9,.1f} KB  {item['name']}")
+                      f"{item['size_kb']:>9,.1f} KB  {item['name']}{images}")
             return 0
 
         if "--restore" in argv:
@@ -74,12 +79,22 @@ def main(argv: list[str]) -> int:
 
             result = service.restore_backup(target, CONFIRMATION)
             print(f"\nRestored {target.name} ({result['statements']} statements).")
+            if result["images"] is None:
+                print("No image archive was found beside it, so product images "
+                      "were left as they are.")
+            else:
+                print(f"Restored {result['images']} product image(s).")
             print(f"The previous database is saved at {result['safety_copy']}")
             return 0
 
         path = service.create_backup()
         print(f"\nBacked up to {path}")
         print(f"  {path.stat().st_size / 1024:,.1f} KB")
+        from smartpos.services.backup_service import media_archive_for
+        media = media_archive_for(path)
+        if media.is_file():
+            print(f"Images: {media}  ({media.stat().st_size / 1024:,.1f} KB)")
+            print("Keep the two files together; a restore needs both.")
         return 0
 
     except SmartPOSError as exc:

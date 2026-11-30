@@ -464,6 +464,32 @@ def test_a_file_that_is_not_an_image_is_refused(svc, tmp_path):
     assert svc.get(pid).image_path is None
 
 
+def test_deleting_a_product_deletes_its_image(svc, tmp_path):
+    from PIL import Image
+
+    pid = svc.create(f"{SKU}I3", "Pictured then deleted")
+    picture = tmp_path / "p.png"
+    Image.new("RGB", (40, 40), "green").save(picture)
+    stored = svc.image_file(svc.attach_image(pid, picture))
+    assert stored is not None
+
+    svc.delete(pid)
+    assert not stored.exists(), "the image of a deleted product must not linger"
+
+
+def test_a_refused_delete_keeps_the_image(svc, tmp_path, monkeypatch):
+    from PIL import Image
+
+    pid = svc.create(f"{SKU}I4", "In use")
+    picture = tmp_path / "p.png"
+    Image.new("RGB", (40, 40), "blue").save(picture)
+    stored = svc.image_file(svc.attach_image(pid, picture))
+    monkeypatch.setattr(svc._repo, "has_activity", lambda *_a, **_k: True)
+    with pytest.raises(ValidationError, match="cannot be deleted"):
+        svc.delete(pid)
+    assert stored.exists()
+
+
 # Pure parsing; runs without a database.
 
 def test_category_lookup_handles_paths_and_ambiguity():

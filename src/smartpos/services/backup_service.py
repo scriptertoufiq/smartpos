@@ -10,13 +10,22 @@ install a command-line tool is not a backup.
 If `mysqldump` *is* available it is used instead, because it is faster and its
 output is the canonical format. The Python path produces a file the same
 `mysql` client could replay.
+
+Product images live on disk, not in the database (the rows hold paths relative
+to MEDIA_DIR). So every backup is a pair: `smartpos_<stamp>.sql` and, when there
+are any images, `smartpos_<stamp>.media.zip` beside it. A restore puts both
+back; without the archive, restoring on another machine -- or restoring an
+older backup after an image was replaced -- leaves products pointing at files
+that are not there.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import zipfile
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -36,6 +45,33 @@ MANAGE = "backup.manage"
 CONFIRMATION = "CONFIRM"
 FILE_PREFIX = "smartpos_"
 ROWS_PER_INSERT = 200
+MEDIA_SUFFIX = ".media.zip"
+
+
+def media_archive_for(dump_file: Path) -> Path:
+    """The image archive that belongs to a dump: x.sql -> x.media.zip."""
+    return dump_file.with_name(dump_file.stem + MEDIA_SUFFIX)
+
+
+def _safe_members(archive: zipfile.ZipFile, root: Path) -> list[zipfile.ZipInfo]:
+    """Every file in the archive, refusing any that would land outside `root`.
+
+    A crafted archive can carry names like ../../somewhere; extracting one
+    blindly writes wherever it says.
+    """
+    root = root.resolve()
+    members = []
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        name = info.filename
+        target = (root / name).resolve()
+        if name.startswith(("/", "\\")) or ".." in Path(name).parts or root not in target.parents:
+            raise ValidationError(
+                f"The image archive contains an unsafe path ({name!r}); "
+                "it was not made by SmartPOS. Nothing was restored.")
+        members.append(info)
+    return members
 
 # `SHOW CREATE VIEW` names the account that created the view, usually root from
 # the container's init scripts. Replaying `DEFINER=root@localhost` as the
@@ -88,11 +124,15 @@ class BackupService:
         files = []
         for path in directory.glob(f"{FILE_PREFIX}*.sql"):
             stat = path.stat()
+            media = media_archive_for(path)
             files.append({
                 "path": path,
                 "name": path.name,
                 "size_kb": round(stat.st_size / 1024, 1),
                 "taken_at": datetime.fromtimestamp(stat.st_mtime),
+                "media": media if media.is_file() else None,
+                "media_kb": (round(media.stat().st_size / 1024, 1)
+                             if media.is_file() else 0.0),
             })
         return sorted(files, key=lambda f: f["taken_at"], reverse=True)
 
@@ -132,12 +172,87 @@ class BackupService:
             raise ValidationError(
                 "The backup file came out empty; nothing was saved.")
 
+        try:
+            images = self._archive_media(media_archive_for(target))
+        except OSError as exc:
+            raise ValidationError(
+                f"The database was saved to {target.name}, but the product "
+                f"images could not be: {exc.strerror or exc}. Free some space "
+                "or choose another folder, then back up again.") from exc
+
         with transaction() as conn:
             self._audit.record(actor.id, "backup.create", "settings", None,
                                {"file": target.name,
-                                "bytes": target.stat().st_size}, conn)
-        log.info("Backup written: %s (%d bytes)", target, target.stat().st_size)
+                                "bytes": target.stat().st_size,
+                                "images": images}, conn)
+        log.info("Backup written: %s (%d bytes, %d image(s))",
+                 target, target.stat().st_size, images)
         return target
+
+    # ------------------------------------------------------------ images
+
+    @staticmethod
+    def _media_files() -> list[Path]:
+        root = get_settings().media_dir
+        if not root.is_dir():
+            return []
+        return sorted(p for p in root.rglob("*") if p.is_file())
+
+    def _archive_media(self, archive: Path) -> int:
+        """Zip the media folder beside the dump. Returns how many files went in.
+
+        Nothing is written when there are no images. Written under a .part
+        name and renamed when complete, like the dump itself.
+        """
+        files = self._media_files()
+        if not files:
+            archive.unlink(missing_ok=True)     # never pair a dump with a stale archive
+            return 0
+        root = get_settings().media_dir
+        partial = archive.with_name(archive.name + ".part")
+        try:
+            # Images are already compressed; storing them is as small and faster.
+            with zipfile.ZipFile(partial, "w", zipfile.ZIP_STORED) as out:
+                for path in files:
+                    out.write(path, path.relative_to(root).as_posix())
+            partial.replace(archive)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        return len(files)
+
+    def _check_media(self, archive: Path) -> None:
+        """Prove an image archive is readable and safe before touching anything."""
+        try:
+            with zipfile.ZipFile(archive) as zipped:
+                _safe_members(zipped, get_settings().media_dir)
+                bad = zipped.testzip()
+        except zipfile.BadZipFile as exc:
+            raise ValidationError(
+                f"{archive.name} is damaged and cannot be read. Nothing was "
+                "restored.") from exc
+        if bad is not None:
+            raise ValidationError(
+                f"{archive.name} is damaged ({bad} fails its checksum). Nothing "
+                "was restored.")
+
+    def _restore_media(self, archive: Path) -> int:
+        """Put the archived images back into the media folder.
+
+        Files are written over any of the same name; images added since the
+        backup are left alone, since nothing in the restored database points
+        at them and deleting files is not a restore's job.
+        """
+        root = get_settings().media_dir
+        root.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(archive) as zipped:
+            members = _safe_members(zipped, root)
+            for info in members:
+                target = root / info.filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zipped.open(info) as source, target.open("wb") as sink:
+                    shutil.copyfileobj(source, sink)
+        return len(members)
 
     def _dump_with_python(self, target: Path, settings) -> None:
         """Read the schema and every row through the application's own connection.
@@ -220,19 +335,28 @@ class BackupService:
             "--no-tablespaces", database.name,
         ]
         env_password = {"MYSQL_PWD": database.password} if database.password else {}
+        # Streamed to a .part file and renamed only when mysqldump succeeds, so
+        # a full disk or a crash never leaves a truncated file that looks like
+        # a good backup -- the same guarantee the Python path gives.
+        partial = target.with_name(target.name + ".part")
         try:
-            import os
-            result = subprocess.run(
-                command, capture_output=True, timeout=600,
-                env={**os.environ, **env_password})
+            with partial.open("wb") as out:
+                result = subprocess.run(
+                    command, stdout=out, stderr=subprocess.PIPE, timeout=600,
+                    env={**os.environ, **env_password})
         except subprocess.TimeoutExpired as exc:
+            partial.unlink(missing_ok=True)
             raise ValidationError(
                 "mysqldump did not finish within ten minutes.") from exc
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
 
         if result.returncode != 0:
+            partial.unlink(missing_ok=True)
             message = result.stderr.decode(errors="replace").strip()
             raise ValidationError(f"mysqldump failed: {message or 'no detail given'}")
-        target.write_bytes(result.stdout)
+        partial.replace(target)
 
     # ---------------------------------------------------------------- restore
 
@@ -262,12 +386,20 @@ class BackupService:
             raise ValidationError(
                 f"{dump_file.name} does not look like a SmartPOS backup — it "
                 "contains no tables.")
+        media = media_archive_for(dump_file)
+        if media.is_file():
+            self._check_media(media)
+
+        # Before anything destructive: the restore drops and recreates every
+        # view, which fails on a view owned by another account (see below).
+        self._take_ownership_of_views()
 
         safety = (self.backup_dir()
                   / f"{FILE_PREFIX}before_restore_{datetime.now():%Y%m%d_%H%M%S}.sql")
         try:
             safety.parent.mkdir(parents=True, exist_ok=True)
             self._dump_with_python(safety, get_settings())
+            self._archive_media(media_archive_for(safety))
         except OSError as exc:
             raise ValidationError(
                 f"The safety copy could not be written to {safety.parent}: "
@@ -302,8 +434,56 @@ class BackupService:
                 cursor.close()
 
         SettingsService.invalidate()
-        log.info("Restored %s (%d statements)", dump_file.name, applied)
-        return {"file": dump_file, "statements": applied, "safety_copy": safety}
+
+        images: int | None = None
+        if media.is_file():
+            try:
+                images = self._restore_media(media)
+            except OSError as exc:
+                raise ValidationError(
+                    f"The database was restored, but the product images could "
+                    f"not be written to {get_settings().media_dir}: "
+                    f"{exc.strerror or exc}.") from exc
+        else:
+            log.warning("%s has no image archive beside it; product images "
+                        "were not restored", dump_file.name)
+        log.info("Restored %s (%d statements, %s image(s))", dump_file.name,
+                 applied, images if images is not None else "no")
+        return {"file": dump_file, "statements": applied, "safety_copy": safety,
+                "images": images}
+
+    def _take_ownership_of_views(self) -> None:
+        """Re-create each view, unchanged, as the application's own account.
+
+        Docker's init scripts run as root, so a fresh install's views are owned
+        by root@localhost. MySQL 8 then refuses the application account a DROP
+        VIEW on them (it lacks SYSTEM_USER), and a restore used to stop there
+        -- after every table had already been replaced. CREATE OR REPLACE is
+        allowed, and makes the account running it the owner, after which the
+        restore's own DROP and CREATE go through. The definitions are not
+        changed, so the views return exactly what they did.
+        """
+        try:
+            with transaction() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        "SELECT TABLE_NAME FROM information_schema.VIEWS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND DEFINER <> CURRENT_USER()")
+                    views = [row[0] for row in cursor.fetchall()]
+                    for view in views:
+                        cursor.execute(f"SHOW CREATE VIEW `{view}`")
+                        create = _strip_definer(cursor.fetchone()[1])
+                        cursor.execute(re.sub(r"^\s*CREATE\b", "CREATE OR REPLACE",
+                                              create, count=1, flags=re.IGNORECASE))
+                        log.info("Took ownership of view %s before restoring", view)
+                finally:
+                    cursor.close()
+        except Exception as exc:
+            raise ValidationError(
+                f"The database's views could not be prepared for the restore "
+                f"({exc}). Nothing was restored. Ask whoever manages MySQL to "
+                "run the restore with an account that may replace views.") from exc
 
     def delete_backup(self, path: Path) -> None:
         self._require()
@@ -311,6 +491,7 @@ class BackupService:
             raise ValidationError("Only files in the backup folder can be removed.")
         try:
             path.unlink()
+            media_archive_for(path).unlink(missing_ok=True)
         except OSError as exc:
             raise ValidationError(f"Could not delete {path.name}: {exc}") from exc
 

@@ -257,6 +257,8 @@ class ProductService:
             self._audit.record(actor.id, "product.delete", "products", None,
                                {"sku": existing["sku"], "name": existing["name"]}, conn)
             self._repo.delete(product_id, conn)
+        # After the commit: a delete that rolled back must keep its picture.
+        self._discard_image(existing.get("image_path"))
 
     # ------------------------------------------------------------- barcodes
 
